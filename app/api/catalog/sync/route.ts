@@ -1462,6 +1462,29 @@ export async function POST(request: NextRequest) {
         ? existingMerchantRecord.free_syrups_included
         : 2;
 
+    const effectivePlanTier: "standard" | "plus" =
+      existingMerchantRecord?.plan_tier === "plus" ? "plus" : "standard";
+    const isPlusTier = effectivePlanTier === "plus";
+
+    // Satisfy `merchants_standard_tier_gating_check` on initial upsert:
+    // Standard-tier merchants require `barmaid_register_ui_enabled = false` (staging via `barmaid_register_ui_staged = true`)
+    // plus canonical SipCash Standard branding/SMS defaults on newly created rows.
+    const standardTierNewRowDefaults: Partial<SipCashMerchantUpsert> =
+      !existingMerchantRecord
+        ? {
+            logo_url: null,
+            logo_dark_url: null,
+            pwa_icon_url: null,
+            background_color: null,
+            brand_color_primary: "#111827",
+            brand_color_accent: "#10b981",
+            show_powered_by: true,
+            theme_mode: "light",
+            storefront_template: "light",
+            winback_sms_enabled: false,
+          }
+        : {};
+
     const merchantPayload: SipCashMerchantUpsert = {
       slug: merchantSlug,
       name: dbaName,
@@ -1471,8 +1494,11 @@ export async function POST(request: NextRequest) {
       syrup_pricing_mode: resolvedSyrupMode,
       free_syrups_included: resolvedFreeSyrups,
       extra_syrup_price_cents: extraSyrupCents,
-      barmaid_register_ui_enabled: true,
+      plan_tier: effectivePlanTier,
+      barmaid_register_ui_enabled: isPlusTier,
+      barmaid_register_ui_staged: true,
       square_category_map: squareCategoryMapForMerchant,
+      ...standardTierNewRowDefaults,
     };
 
     const incomingToken = (body.posAuth?.accessToken || "").trim();

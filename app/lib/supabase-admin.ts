@@ -36,6 +36,20 @@ export interface SipCashMerchantRow {
   plan_tier?: SipCashPlanTier;
   barmaid_register_ui_enabled?: boolean;
   barmaid_register_ui_staged?: boolean;
+  logo_url?: string | null;
+  logo_dark_url?: string | null;
+  pwa_icon_url?: string | null;
+  background_color?: string | null;
+  brand_color_primary?: string;
+  brand_color_accent?: string;
+  show_powered_by?: boolean;
+  theme_mode?: "light" | "dark";
+  storefront_template?:
+    | "light"
+    | "dark_trailer"
+    | "dark_brand_band"
+    | "dark_clean";
+  winback_sms_enabled?: boolean;
   pos_provider: SipCashPosProvider;
   pos_merchant_id: string | null;
   pos_location_id: string | null;
@@ -65,6 +79,20 @@ export interface SipCashMerchantUpsert {
   plan_tier?: SipCashPlanTier;
   barmaid_register_ui_enabled?: boolean;
   barmaid_register_ui_staged?: boolean;
+  logo_url?: string | null;
+  logo_dark_url?: string | null;
+  pwa_icon_url?: string | null;
+  background_color?: string | null;
+  brand_color_primary?: string;
+  brand_color_accent?: string;
+  show_powered_by?: boolean;
+  theme_mode?: "light" | "dark";
+  storefront_template?:
+    | "light"
+    | "dark_trailer"
+    | "dark_brand_band"
+    | "dark_clean";
+  winback_sms_enabled?: boolean;
   pos_provider?: SipCashPosProvider;
   pos_merchant_id?: string | null;
   pos_location_id?: string | null;

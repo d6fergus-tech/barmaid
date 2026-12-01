@@ -120,6 +120,16 @@ const EMPTY_STORE_PROFILE: StoreProfileData = {
   zipCode: "",
 };
 
+function isUntouchedProfilePlaceholder(value?: string | null): boolean {
+  const trimmed = (value || "").trim();
+  return (
+    !trimmed ||
+    /^(unassigned|unassigned\s+client|pending\s+license\s+verification|merchant-slug)$/i.test(
+      trimmed
+    )
+  );
+}
+
 function parseCityStateZipFromAddress(rawAddress: string): {
   city?: string;
   state?: string;
@@ -483,9 +493,13 @@ export default function MultiSourceIntakeStagingPage() {
             zipCode: parsed.storeProfile.zipCode || "",
           };
           writeStoreProfileToInputs(hydratedProfile);
-          if (hydratedProfile.merchantSlug) {
-            slugManuallyEditedRef.current = true;
-          }
+          const autoDerivedSlug = toSlug(
+            hydratedProfile.dbaName || hydratedProfile.legalName || ""
+          );
+          slugManuallyEditedRef.current = Boolean(
+            hydratedProfile.merchantSlug &&
+              hydratedProfile.merchantSlug !== autoDerivedSlug
+          );
         }
 
         if (typeof parsed.licenseDetected === "boolean") {
@@ -1130,49 +1144,33 @@ export default function MultiSourceIntakeStagingPage() {
           ""
         ).trim();
 
-        // Populate storeProfile.legalName with the official entity from the license
-        const reconciledLegal = extractedLegal || current.legalName;
+        // Populate storeProfile.legalName only if still blank/placeholder
+        const reconciledLegal = !isUntouchedProfilePlaceholder(current.legalName)
+          ? current.legalName.trim()
+          : extractedLegal;
 
-        // Reconcile DBA / Trade Name:
-        // If storeProfile.dbaName was already populated from a menu board, retain it
-        // unless the license explicitly defines a conflicting trade name.
+        // Reconcile DBA / Trade Name & merchant_slug:
+        // Never overwrite a non-empty user-entered DBA / Trade Name or merchant_slug.
         const currentDba = current.dbaName.trim();
-        const hasExistingDba =
-          Boolean(currentDba) && currentDba.toLowerCase() !== "unassigned";
-
-        const isDistinctTradeNameFromLegal =
-          Boolean(extractedTrade) &&
-          extractedTrade.toLowerCase() !== "unassigned" &&
-          normalizeKey(extractedTrade) !== normalizeKey(extractedLegal);
-        const hasExplicitLicenseTradeName =
-          Boolean(extractedTrade) &&
-          extractedTrade.toLowerCase() !== "unassigned" &&
-          (extracted.hasExplicitTradeName === true ||
-            isDistinctTradeNameFromLegal);
+        const hasExistingDba = !isUntouchedProfilePlaceholder(currentDba);
+        const currentSlug = current.merchantSlug.trim();
+        const hasExistingSlug = !isUntouchedProfilePlaceholder(currentSlug);
 
         let reconciledDba = currentDba;
-        if (hasExistingDba) {
+        if (!hasExistingDba) {
           if (
-            hasExplicitLicenseTradeName &&
-            normalizeKey(extractedTrade) !== normalizeKey(currentDba)
+            extractedTrade &&
+            !isUntouchedProfilePlaceholder(extractedTrade)
           ) {
             reconciledDba = extractedTrade;
           }
-        } else if (hasExplicitLicenseTradeName) {
-          reconciledDba = extractedTrade;
-        } else if (
-          extractedTrade &&
-          extractedTrade.toLowerCase() !== "unassigned"
-        ) {
-          reconciledDba = extractedTrade;
         }
 
-        const currentSlug = current.merchantSlug.trim();
         const preferredSlugSource = reconciledDba || reconciledLegal;
         const resolvedSlug =
-          (slugManuallyEditedRef.current &&
-          currentSlug &&
-          currentSlug.toLowerCase() !== "unassigned"
+          (hasExistingDba && hasExistingSlug
+            ? currentSlug
+            : slugManuallyEditedRef.current && hasExistingSlug
             ? currentSlug
             : toSlug(preferredSlugSource)) ||
           extracted.merchantSlug?.trim() ||
@@ -1197,23 +1195,23 @@ export default function MultiSourceIntakeStagingPage() {
           "";
 
         const nextPhysicalAddress =
+          current.physicalAddress?.trim() ||
           extractedPhysical ||
-          current.physicalAddress ||
           extractedSingleAddr ||
           "";
         const nextMailingAddress =
-          extractedMailing || current.mailingAddress || "";
+          current.mailingAddress?.trim() || extractedMailing || "";
         const chosenMode: AddressSelectionMode =
           current.selectedAddressType || "physical";
         const nextPrimaryAddress =
-          chosenMode === "mailing" && nextMailingAddress
+          current.address?.trim() ||
+          current.streetAddress?.trim() ||
+          (chosenMode === "mailing" && nextMailingAddress
             ? nextMailingAddress
             : nextPhysicalAddress ||
               extractedSingleAddr ||
-              current.address ||
-              current.streetAddress ||
               nextMailingAddress ||
-              "";
+              "");
 
         const nextProfile: StoreProfileData = {
           legalName: reconciledLegal,
@@ -1224,12 +1222,13 @@ export default function MultiSourceIntakeStagingPage() {
           address: nextPrimaryAddress,
           selectedAddressType: chosenMode,
           streetAddress: nextPrimaryAddress,
-          city: extracted.city?.trim() || current.city,
-          state: extracted.state?.trim() || current.state,
+          city: current.city.trim() || extracted.city?.trim() || "",
+          state: current.state.trim() || extracted.state?.trim() || "",
           zipCode:
+            current.zipCode.trim() ||
             extracted.zipCode?.trim() ||
             extracted.zip?.trim() ||
-            current.zipCode,
+            "",
         };
 
         writeStoreProfileToInputs(nextProfile);
@@ -1304,27 +1303,29 @@ export default function MultiSourceIntakeStagingPage() {
         }
 
         // Signboard & Menu Header Merchant Detection:
-        // If storeProfile.dbaName is empty or 'unassigned', automatically populate dbaName with detectedStoreName
-        // and auto-derive merchantSlug (leaving legalName blank until confirmed).
+        // Only populate dbaName & merchantSlug if the user has NOT already entered a non-empty DBA / Trade Name.
         const detectedStoreName =
           typeof json.data.detectedStoreName === "string"
             ? json.data.detectedStoreName.trim()
             : "";
         const currentProfile = readStoreProfileFromDom();
         let nextProfile = currentProfile;
+        let didPopulateDbaFromBoard = false;
 
         if (
           detectedStoreName &&
-          detectedStoreName.toLowerCase() !== "unassigned"
+          !isUntouchedProfilePlaceholder(detectedStoreName)
         ) {
           const currentDba = currentProfile.dbaName.trim();
-          if (!currentDba || currentDba.toLowerCase() === "unassigned") {
+          const hasExistingDba = !isUntouchedProfilePlaceholder(currentDba);
+          const currentSlug = currentProfile.merchantSlug.trim();
+          const hasExistingSlug = !isUntouchedProfilePlaceholder(currentSlug);
+
+          if (!hasExistingDba) {
             const derivedSlug = toSlug(detectedStoreName);
-            const currentSlug = currentProfile.merchantSlug.trim();
-            const shouldAutoSetSlug =
-              !slugManuallyEditedRef.current ||
-              !currentSlug ||
-              currentSlug.toLowerCase() === "unassigned";
+            const shouldAutoSetSlug = !(
+              slugManuallyEditedRef.current && hasExistingSlug
+            );
 
             nextProfile = {
               ...currentProfile,
@@ -1332,6 +1333,7 @@ export default function MultiSourceIntakeStagingPage() {
               merchantSlug: shouldAutoSetSlug ? derivedSlug : currentSlug,
               legalName: currentProfile.legalName,
             };
+            didPopulateDbaFromBoard = true;
             writeStoreProfileToInputs(nextProfile);
           }
         }
@@ -1456,8 +1458,10 @@ export default function MultiSourceIntakeStagingPage() {
           prev.map((a) => (a.id === asset.id ? { ...a, status: "ready" } : a))
         );
         setStatusBanner(
-          detectedStoreName
+          didPopulateDbaFromBoard
             ? `Appended ${extractedDrinks.length} menu items from "${file.name}" (Detected Storefront: ${detectedStoreName} → ${nextProfile.merchantSlug}).`
+            : nextProfile.dbaName
+            ? `Appended ${extractedDrinks.length} menu items from "${file.name}" (preserved shop identity: ${nextProfile.dbaName} → ${nextProfile.merchantSlug}).`
             : `Appended ${extractedDrinks.length} menu items from "${file.name}" into staging.`
         );
       } catch (err: unknown) {
@@ -1539,24 +1543,24 @@ export default function MultiSourceIntakeStagingPage() {
 
         if (invPhysical || invMailing || invFallbackAddr) {
           const reconciledPhysical =
+            currentProfile.physicalAddress?.trim() ||
             invPhysical ||
-            currentProfile.physicalAddress ||
             (!invMailing ? invFallbackAddr : "") ||
             "";
           const reconciledMailing =
-            invMailing || currentProfile.mailingAddress || "";
+            currentProfile.mailingAddress?.trim() || invMailing || "";
           const chosenMode: AddressSelectionMode =
             currentProfile.selectedAddressType || "physical";
 
           const resolvedPrimaryAddr =
-            chosenMode === "mailing" && reconciledMailing
+            currentProfile.address?.trim() ||
+            currentProfile.streetAddress?.trim() ||
+            (chosenMode === "mailing" && reconciledMailing
               ? reconciledMailing
               : reconciledPhysical ||
                 invFallbackAddr ||
-                currentProfile.address ||
-                currentProfile.streetAddress ||
                 reconciledMailing ||
-                "";
+                "");
 
           const parsedParts = parseCityStateZipFromAddress(resolvedPrimaryAddr);
 
@@ -1567,9 +1571,9 @@ export default function MultiSourceIntakeStagingPage() {
             address: resolvedPrimaryAddr,
             selectedAddressType: chosenMode,
             streetAddress: resolvedPrimaryAddr,
-            city: currentProfile.city || parsedParts.city || "",
-            state: currentProfile.state || parsedParts.state || "",
-            zipCode: currentProfile.zipCode || parsedParts.zip || "",
+            city: currentProfile.city.trim() || parsedParts.city || "",
+            state: currentProfile.state.trim() || parsedParts.state || "",
+            zipCode: currentProfile.zipCode.trim() || parsedParts.zip || "",
           };
 
           writeStoreProfileToInputs(nextProfile);

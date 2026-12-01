@@ -173,3 +173,15 @@ app/
 
 ### 3. Next Up (Resume Target)
 - Run a live end-to-end test in `"sipcash-only"` mode with an isolated test merchant slug (such as `konowac-coffee`) and verify the synced rows in Supabase and SipCash.
+
+---
+
+## Session Update: November 30, 2026 — Milestone v0.93-onboarding-polish
+
+### 1. Standard-Tier Merchant Upsert Hygiene (`app/api/catalog/sync/route.ts` & `app/lib/supabase-admin.ts`)
+- Resolved the `merchants_standard_tier_gating_check` constraint warning on initial `public.merchants` upserts by explicitly setting `plan_tier: "standard"`, `barmaid_register_ui_enabled: false` (`true` only when `plan_tier === "plus"`), `barmaid_register_ui_staged: true`, and canonical SipCash Standard branding/SMS defaults (`logo_url: null`, `logo_dark_url: null`, `pwa_icon_url: null`, `background_color: null`, `brand_color_primary: "#111827"`, `brand_color_accent: "#10b981"`, `show_powered_by: true`, `theme_mode: "light"`, `storefront_template: "light"`, `winback_sms_enabled: false`) on new merchant rows, while keeping the defensive fallback intact.
+
+### 2. Preserving User-Entered Store Identity Across OCR (`app/onboard/intake/page.tsx`)
+- Updated license, menu-board, and vendor-invoice OCR handlers so that whenever the operator has already entered a non-empty **DBA / Trade Name** (or custom `merchant_slug`), OCR extraction appends menu items, modifiers, retail SKUs, and any still-blank profile fields without overwriting the user-entered shop name or `merchant_slug`.
+- Fixed hydration slug-lock detection so auto-derived slugs stay synchronized when editing DBA / Trade Name while custom slugs remain preserved.
+
