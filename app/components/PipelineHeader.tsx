@@ -2,7 +2,7 @@
 
 import React from "react";
 import Link from "next/link";
-import type { OnboardingSession } from "@/app/onboard/intake/page";
+import type { OnboardingSession } from "@/app/lib/pipeline-store";
 
 export type PipelineStepNumber = 1 | 2 | 3 | 4 | 5;
 

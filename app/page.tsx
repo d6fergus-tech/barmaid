@@ -5,28 +5,32 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   INTAKE_STAGE_STORAGE_KEY,
+  RULES_CONFIG_STORAGE_KEY,
+  SIPPASS_CANONICAL_CATEGORIES,
   toSlug,
   readSavedSessionsFromStorage,
   restoreSessionToActiveStage,
   clearActiveStageAndRulesFromStorage,
-  type IntakeStageData,
-  type OnboardingSession,
-} from "@/app/onboard/intake/page";
-import {
-  RULES_CONFIG_STORAGE_KEY,
   deriveModifierPricingFromStage,
   resolveModifierOptionUpcharge,
+  getPosAuthStorageKey,
+  getCanonicalCategoryColor,
+  normalizeToCanonicalSipPassCategory,
+  stripSizePrefix,
+  sanitizePagesLabels,
+  type IntakeStageData,
+  type OnboardingSession,
   type BusinessRulesConfig,
   type PersistedAuditMetrics,
   type PersistedLayoutTemplateCode,
   type PersistedPreOptimizeSnapshot,
   type StudioNavigationMode,
   type StudioHardwareFormFactor,
-} from "@/app/onboard/rules/page";
-import {
-  getPosAuthStorageKey,
   type PosAuthRecord,
-} from "@/app/onboard/connect/page";
+  type SipPassCanonicalCategory,
+  type TileColor,
+  type GridTile,
+} from "@/app/lib/pipeline-store";
 import PipelineHeader from "@/app/components/PipelineHeader";
 
 const PRE_OPTIMIZE_SNAPSHOT_STORAGE_KEY = "barmaid_pre_optimize_snapshot";
@@ -100,7 +104,6 @@ type SquareRawCategory = {
 };
 
 type ArchetypeId = "fast-cash" | "specialty" | "color-coded";
-type TileColor = "amber" | "cyan" | "emerald" | "slate" | "blank";
 
 const toTemplateStorageCode = (
   arch: ArchetypeId
@@ -149,163 +152,12 @@ const getTemplateAuditMetrics = (
   };
 };
 
-export const SIPPASS_CANONICAL_CATEGORIES = [
-  "Espresso Classics",
-  "Energy & Lotus",
-  "Cold Bar & Blended",
-  "Teas & Refreshers",
-  "Bakery & Food",
-  "Retail & Packaged",
-] as const;
-
-export type SipPassCanonicalCategory =
-  (typeof SIPPASS_CANONICAL_CATEGORIES)[number];
-
-export const getCanonicalCategoryColor = (
-  category: SipPassCanonicalCategory
-): TileColor => {
-  switch (category) {
-    case "Espresso Classics":
-      return "amber";
-    case "Energy & Lotus":
-    case "Cold Bar & Blended":
-    case "Teas & Refreshers":
-      return "cyan";
-    case "Bakery & Food":
-      return "emerald";
-    case "Retail & Packaged":
-      return "slate";
-  }
-};
-
-export const normalizeToCanonicalSipPassCategory = (
-  itemName: string,
-  rawCategoryName?: string,
-  classification?: string
-): { folderName: SipPassCanonicalCategory; folderColor: TileColor } => {
-  const trimmedCat = (rawCategoryName || "").trim();
-  const lowerCat = trimmedCat.toLowerCase();
-  const lowerName = (itemName || "")
-    .toLowerCase()
-    .replace(/^\d+oz\s+/i, "")
-    .replace(/\s+\(base\)$/i, "")
-    .trim();
-  const combined = `${lowerName} ${lowerCat}`;
-
-  // 0. Respect explicit canonical category overrides (e.g., from Station Color Coding in Tile Inspector)
-  if (lowerCat === "bakery & food") {
-    return { folderName: "Bakery & Food", folderColor: "emerald" };
-  }
-  if (lowerCat === "retail & packaged") {
-    return { folderName: "Retail & Packaged", folderColor: "slate" };
-  }
-  if (lowerCat === "energy & lotus") {
-    return { folderName: "Energy & Lotus", folderColor: "cyan" };
-  }
-  if (lowerCat === "cold bar & blended") {
-    return { folderName: "Cold Bar & Blended", folderColor: "cyan" };
-  }
-  if (lowerCat === "teas & refreshers") {
-    return { folderName: "Teas & Refreshers", folderColor: "cyan" };
-  }
-  if (lowerCat === "espresso classics" || lowerCat === "hot espresso bar") {
-    return { folderName: "Espresso Classics", folderColor: "amber" };
-  }
-
-  // 1. Bakery & Food: classification "food" or matching bakery/food keywords
-  // Note: check "\bbar\b" against lowerName only so "Espresso Bar" / "Cold Bar" in rawCategoryName does not false-match
-  if (
-    classification === "food" ||
-    /\b(cookie|cookies|muffin|muffins|scone|scones|bagel|bagels|sandwich|sandwiches|bread|pastry|pastries|treat|treats|crispie|cake|bar|bars|roll|rolls|croissant|quiche|burrito|ciabatta|toast|pretzel|biscotti|danish|donut|doughnut|wrap|panini|waffle|oatmeal|egg bite)\b/i.test(
-      lowerName
-    ) ||
-    /\b(bakery|food|pastry|pastries|breakfast)\b/i.test(lowerCat)
-  ) {
-    return { folderName: "Bakery & Food", folderColor: "emerald" };
-  }
-
-  // 2. Retail & Packaged: classification "retail_item" or matching retail/merchandise keywords
-  if (
-    classification === "retail_item" ||
-    /\b(bean|beans|1\s*lb|5\s*lb|12\s*oz\s*bag|merch|merchandise|tumbler|mug|cup|rehydrate|retail|sticker|stickers|whole\s*bean|gift\s*card|shirt|hoodie|packaged|bagged)\b/i.test(
-      combined
-    ) ||
-    (classification === "retail_item" && /\bspark\b/i.test(combined))
-  ) {
-    return { folderName: "Retail & Packaged", folderColor: "slate" };
-  }
-
-  // 3. Energy & Lotus: matching energy, lotus, red bull, fusion, blast, spark, italian soda
-  if (
-    /\b(lotus|red\s*bull|redbull|energy|rebel|fusion|blast|spark|italian\s*soda|torani\s*energy|infusion|spritzer|rockstar|monster|charger|fizz)\b/i.test(
-      combined
-    )
-  ) {
-    return { folderName: "Energy & Lotus", folderColor: "cyan" };
-  }
-
-  // 4. Cold Bar & Blended: matching frappe, smoothie, blended, freeze, boba, iced blended, shake
-  if (
-    /\b(frappe|frappuccino|smoothie|smoothies|blended|freeze|boba|bubble|iced\s*blended|shake|milkshake|granita|slush|big\s*train|frost|cooler)\b/i.test(
-      combined
-    )
-  ) {
-    return { folderName: "Cold Bar & Blended", folderColor: "cyan" };
-  }
-
-  // 5. Teas & Refreshers: matching chai, tea, matcha, lemonade, refresher, london fog, tisane, iced tea, green tea, herbal
-  if (
-    /\b(chai|tea|teas|matcha|lemonade|refresher|refreshers|london\s*fog|tisane|iced\s*tea|green\s*tea|black\s*tea|herbal|arnold\s*palmer|palmer|earl\s*grey|chamomile|hibiscus)\b/i.test(
-      combined
-    )
-  ) {
-    return { folderName: "Teas & Refreshers", folderColor: "cyan" };
-  }
-
-  // 6. Retail & Packaged fallback for standalone "spark" if not caught above and explicitly in retail context, otherwise Espresso Classics
-  // 6. Espresso Classics: any remaining drinks, coffee items, or items matching latte, mocha, americano, drip, breve, cappuccino, macchiato, espresso, cortado, cold brew, nitro, pour over, cafe au lait, hot chocolate
-  return { folderName: "Espresso Classics", folderColor: "amber" };
-};
-
-type GridTile = {
-  id: number;
-  label: string;
-  price: string;
-  color: TileColor;
-  categoryName?: string;
-};
-
 type CategoryFolderGroup = {
   folderName: SipPassCanonicalCategory;
   itemCount: number;
   color: TileColor;
   items: GridTile[];
 };
-
-export const stripSizePrefix = (label: string): string =>
-  label
-    .replace(
-      /^(8\s*oz|12\s*oz|16\s*oz|20\s*oz|24\s*oz|32\s*oz)\s+/i,
-      ""
-    )
-    .trim();
-
-export const sanitizePagesLabels = (pagesInput: GridTile[][]): GridTile[][] =>
-  pagesInput.map((page) =>
-    page.map((tile) => {
-      if (
-        tile.color === "blank" ||
-        tile.label === "[Empty Slot]" ||
-        tile.label === "[Open Slot]"
-      ) {
-        return tile;
-      }
-      return {
-        ...tile,
-        label: stripSizePrefix(tile.label),
-      };
-    })
-  );
 
 const createEmptyPage = (pageIndex: number): GridTile[] => {
   const startIndex = pageIndex * 20 + 1;

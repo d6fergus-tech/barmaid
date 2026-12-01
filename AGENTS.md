@@ -102,3 +102,54 @@ app/
 
 * **Verification Tag**:
   - `git tag v0.66-menu-board-merchant-extraction-complete` pushed to `d6fergus-tech/barmaid` on GitHub.
+  ## Session Update: October 27, 2026 — Milestone v0.90-single-flow-unification-complete
+
+### 1. Architectural & Routing Unification
+- **Master Command Console Root Entry:** Configured `app/page.tsx` so that root visits (`/`) without active parameters automatically route to `/dashboard`, establishing the layered client project folders as the primary home base.
+- **Single Linear 5-Step Pipeline:** Retired conflicting in-page tabs (`Dual-Intake & Staging`, `Review & Deploy`) in favor of a unified global stepper banner:
+  - `Step 1: Document Intake` (`/onboard/intake?merchant=[slug]`)
+  - `Step 2: Business Rules` (`/onboard/rules?merchant=[slug]`)
+  - `Step 3: POS Connect` (`/onboard/connect?merchant=[slug]`)
+  - `Step 4: Ergonomics Studio` (`/studio` or `/?tab=studio&merchant=[slug]`)
+  - `Step 5: Review & Deploy` (`/onboard/review?merchant=[slug]`)
+- **Forward & Backward Routing:** Step 3 links cleanly forward to Step 4, and the primary action button at the bottom of the Studio routes forward to `Step 5: Review & Deploy` (`/onboard/review`).
+
+### 2. Studio Toolbar & Optimizer Integration
+- **Surface In-Studio Optimization:** Integrated the Audit Health Score / Tap Friction badge, `⚡ Auto-Optimize Layout`, and `↺ Undo Optimization` snapshot controls directly into the Step 4 Studio header toolbar.
+- **Integrated Control Set:** Archetype templates (`Fast-Cash`, `Specialty`, `Color-Zoned`), Navigation Mode (`Flat Speed Grid` vs. `Category-First`), and Hardware Form Factor (`iPad Stand 5×4` vs. `Square Terminal Portrait`) operate cohesively on the same active canvas.
+
+### 3. Canonical SipPass Taxonomy & Dynamic Routing
+- **Strict 6-Family Taxonomy:** Replaced arbitrary OCR board titles and catch-all buckets with the strict SipPass canonical enum:
+  - `Espresso Classics`
+  - `Energy & Lotus`
+  - `Cold Bar & Blended`
+  - `Teas & Refreshers`
+  - `Bakery & Food`
+  - `Retail & Packaged`
+- **Dynamic Tile-to-Folder Sync:** Linked Tile Inspector station color buttons directly to `categoryName` mutations, ensuring items immediately move between category folders upon reassignment.
+- **Top-Level Modifier Exclusion:** Filtered standalone modifier options out of top-level folder grids to preserve drink-first navigation.
+
+### 4. Modifier Sheet & Variation Pricing Accuracy
+- **Eliminated Size Price Heuristics:** Replaced artificial incremental offsets (`+$1.00`, `+$1.50`) in the Square Register modifier modal with direct lookups against the item's parsed `variations` array across 12oz, 16oz, 24oz, and 32oz sizes.
+- **Dynamic Modifier Upcharges:** Bound add-on pricing (Alternative Milk, Extra Sweet, Extra Shot, Syrups) directly to client rules and staged modifier values.
+- **Button Label Hygiene:** Stripped hardcoded size prefixes (`16oz`) from grid buttons in favor of canonical product names, with attached modifier and sizing sets visible in the Tile Inspector.
+
+### 5. Git Milestone Checkpoints
+- `v0.77-pre-unified-flow-and-optimizer`
+- `v0.78-unified-flow-and-studio-optimizer-complete`
+- `v0.79-pre-sippass-category-alignment`
+- `v0.80-sippass-canonical-categories-complete`
+- `v0.81-pre-category-reassignment-sync`
+- `v0.82-category-reassignment-sync-complete`
+- `v0.83-pre-strict-canonical-taxonomy`
+- `v0.84-strict-canonical-taxonomy-complete`
+- `v0.85-pre-strip-size-prefix-and-link-modifiers`
+- `v0.86-clean-labels-and-modifier-badges-complete`
+- `v0.87-pre-modifier-sheet-price-sync`
+- `v0.88-modifier-sheet-price-sync-complete`
+- `v0.89-pre-single-flow-unification`
+- `v0.90-single-flow-unification-complete` (Current HEAD)
+
+### 6. Next Up (Resume Target)
+- Conduct end-to-end verification of `Step 5: Review & Deploy` (`/onboard/review`).
+- Validate final catalog payload structure for Square Catalog API sync and Supabase multi-tenant push.

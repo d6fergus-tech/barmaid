@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   INTAKE_STAGE_STORAGE_KEY,
+  RULES_CONFIG_STORAGE_KEY,
   toSlug,
   readSavedSessionsFromStorage,
   upsertSessionInArchive,
@@ -14,17 +15,12 @@ import {
   restoreSessionToActiveStage,
   exportAllSessionsJson,
   exportSingleSessionJson,
+  getPosAuthStorageKey,
   type IntakeStageData,
   type OnboardingSession,
-} from "@/app/onboard/intake/page";
-import {
-  RULES_CONFIG_STORAGE_KEY,
   type BusinessRulesConfig,
-} from "@/app/onboard/rules/page";
-import {
-  getPosAuthStorageKey,
   type PosAuthRecord,
-} from "@/app/onboard/connect/page";
+} from "@/app/lib/pipeline-store";
 
 export default function BarMaidMasterDashboardPage() {
   const router = useRouter();

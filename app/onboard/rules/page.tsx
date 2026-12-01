@@ -8,6 +8,9 @@ import PipelineHeader, {
 } from "@/app/components/PipelineHeader";
 import {
   INTAKE_STAGE_STORAGE_KEY,
+  RULES_CONFIG_STORAGE_KEY,
+  DEFAULT_SIZE_MATRIX,
+  DEFAULT_MODIFIER_PRICING,
   toSlug,
   readSavedSessionsFromStorage,
   upsertSessionInArchive,
@@ -16,23 +19,25 @@ import {
   clearActiveStageAndRulesFromStorage,
   restoreSessionToActiveStage,
   exportAllSessionsJson,
+  normalizeRegisterCategory,
+  normalizeCupSizeKey,
+  extractItemVariations,
+  resolveItemVariationPrice,
+  deriveModifierPricingFromStage,
+  resolveModifierOptionUpcharge,
   type IntakeStageData,
   type StagedMenuItem,
   type StagedModifierOption,
   type StagedRetailItem,
   type StagedSupplyItem,
   type OnboardingSession,
-} from "@/app/onboard/intake/page";
-
-export const RULES_CONFIG_STORAGE_KEY = "barmaid_rules_config";
-
-export type CupSizeLabel = "8oz" | "12oz" | "16oz" | "20oz" | "24oz" | "32oz";
-
-export type ModalAssignableCategory =
-  | "Beverages"
-  | "Food"
-  | "Retail"
-  | "Supplies";
+  type CupSizeLabel,
+  type ModalAssignableCategory,
+  type CupSizeRule,
+  type ModifierPricingRules,
+  type BusinessRulesConfig,
+  type PreviewCatalogItem,
+} from "@/app/lib/pipeline-store";
 
 const MODAL_CATEGORY_OPTIONS: readonly ModalAssignableCategory[] = [
   "Beverages",
@@ -48,383 +53,11 @@ const CANONICAL_REGISTER_TABS = [
   "Retail",
 ] as const;
 
-export function normalizeRegisterCategory(
-  rawCategory?: string,
-  classification?: "drink" | "food" | "retail_item" | "operational_supply"
-): string {
-  const trimmed = (rawCategory || "").trim();
-
-  if (
-    classification === "retail_item" ||
-    /^retail(\s*(&|and)\s*bulk|\s+packaged|\s+items?|\s+skus?)?$/i.test(
-      trimmed
-    ) ||
-    /^bulk(\s+retail)?$/i.test(trimmed)
-  ) {
-    return "Retail";
-  }
-
-  if (
-    /^supplies|operational\s+suppl(y|ies)$/i.test(trimmed) ||
-    classification === "operational_supply"
-  ) {
-    return "Supplies";
-  }
-
-  if (
-    classification === "food" ||
-    /^(food(\s*(&|and)\s*(pastries|bakery|snacks?))?|pastries|pastry|bakery|snacks?|breakfast|sandwiches)$/i.test(
-      trimmed
-    )
-  ) {
-    return "Food";
-  }
-
-  if (
-    !trimmed ||
-    /^(beverages?|drinks?(\s*(&|and)\s*beverages?)?|espresso(\s*(&|and)\s*classics?)?|hot\s+espresso|iced\s+espresso|coffee|cold\s+brew|energy(\s+drinks?)?|lotus(\s+energy)?|tea(\s*(&|and)\s*boba)?|boba|smoothies?|frappes?|blended|classics?|kiddie(\s+corner)?|kids(\s+drinks?)?|big\s+train|specialty(\s+drinks?)?|hot\s+drinks?|cold\s+drinks?)$/i.test(
-      trimmed
-    )
-  ) {
-    return "Beverages";
-  }
-
-  return trimmed;
-}
-
-export interface CupSizeRule {
-  size: CupSizeLabel;
-  enabled: boolean;
-  defaultShots: number;
-  defaultSyrupPumps: number;
-}
-
-export interface ModifierPricingRules {
-  altMilkUpchargeDollars: number;
-  extraShotDollars: number;
-  syrupSauceAddOnDollars: number;
-}
-
-export type PersistedTileColor =
-  | "amber"
-  | "cyan"
-  | "emerald"
-  | "slate"
-  | "blank";
-
-export interface PersistedGridTile {
-  id: number;
-  label: string;
-  price: string;
-  color: PersistedTileColor;
-}
-
-export interface PersistedAuditMetrics {
-  healthScore: number;
-  frictionLabel: string;
-  averageBaristaTaps: number;
-  targetMet: boolean;
-}
-
-export type PersistedLayoutTemplateCode =
-  | "FAST-CASH"
-  | "SPECIALTY"
-  | "COLOR-ZONED";
-
-export type StudioNavigationMode = "flat-speed" | "category-folders";
-export type StudioHardwareFormFactor = "ipad-landscape" | "terminal-portrait";
-
-export interface PersistedPreOptimizeSnapshot {
-  pages: PersistedGridTile[][];
-  metrics: PersistedAuditMetrics;
-  activeLayoutTemplate?: PersistedLayoutTemplateCode;
-  capturedAt: string;
-}
-
-export interface BusinessRulesConfig {
-  merchant_slug: string;
-  sizeMatrix: CupSizeRule[];
-  modifierPricing: ModifierPricingRules;
-  preferredPosPreview: "square" | "clover";
-  savedAt: string;
-  activeLayoutTemplate?: PersistedLayoutTemplateCode;
-  navigationMode?: StudioNavigationMode;
-  hardwareFormFactor?: StudioHardwareFormFactor;
-  isOptimized?: boolean;
-  optimizedGridPages?: PersistedGridTile[][];
-  preOptimizeSnapshot?: PersistedPreOptimizeSnapshot | null;
-}
-
-interface PreviewCatalogItem {
-  id: string;
-  name: string;
-  category: string;
-  basePrice: number;
-  variations: Array<{ size: string; price: number }>;
-  isRetail?: boolean;
-}
-
 interface GroupedModifiers {
   groupLabel: string;
   upchargePrice: number;
   options: string[];
   optionPrices: Record<string, number>;
-}
-
-const DEFAULT_SIZE_MATRIX: CupSizeRule[] = [
-  { size: "8oz", enabled: true, defaultShots: 1, defaultSyrupPumps: 2 },
-  { size: "12oz", enabled: true, defaultShots: 2, defaultSyrupPumps: 3 },
-  { size: "16oz", enabled: true, defaultShots: 2, defaultSyrupPumps: 4 },
-  { size: "20oz", enabled: true, defaultShots: 4, defaultSyrupPumps: 5 },
-  { size: "24oz", enabled: true, defaultShots: 4, defaultSyrupPumps: 6 },
-  { size: "32oz", enabled: true, defaultShots: 6, defaultSyrupPumps: 7 },
-];
-
-const DEFAULT_MODIFIER_PRICING: ModifierPricingRules = {
-  altMilkUpchargeDollars: 0.75,
-  extraShotDollars: 0.75,
-  syrupSauceAddOnDollars: 0.5,
-};
-
-export function normalizeCupSizeKey(rawSize: string): string {
-  const trimmed = (rawSize || "").trim();
-  const ozMatch = trimmed.match(/(\d+)\s*(?:fl\.?\s*)?oz/i);
-  if (ozMatch) {
-    return `${ozMatch[1]}oz`.toLowerCase();
-  }
-  const numOnly = trimmed.match(/^(\d+)$/);
-  if (numOnly) {
-    return `${numOnly[1]}oz`.toLowerCase();
-  }
-  if (/^(xs|short|kids?)$/i.test(trimmed)) return "8oz";
-  if (/^(s|sm|small|tall)$/i.test(trimmed)) return "12oz";
-  if (/^(m|med|medium|grande)$/i.test(trimmed)) return "16oz";
-  if (/^(l|lg|large|venti)$/i.test(trimmed)) return "24oz";
-  if (/^(xl|extra\s*large|trenta)$/i.test(trimmed)) return "32oz";
-  return trimmed.toLowerCase().replace(/\s+/g, "");
-}
-
-export function extractItemVariations(
-  item: {
-    variations?: Array<{ size: string; price: number }>;
-    prices?: Record<string, number> | Array<{ size: string; price: number }>;
-  }
-): Array<{ size: string; price: number }> {
-  const result: Array<{ size: string; price: number }> = [];
-  const seen = new Set<string>();
-
-  if (Array.isArray(item.variations)) {
-    item.variations.forEach((v) => {
-      if (!v || typeof v.price !== "number" || v.price <= 0) return;
-      const normSize = normalizeCupSizeKey(v.size) || v.size.trim();
-      if (!seen.has(normSize)) {
-        seen.add(normSize);
-        result.push({ size: normSize, price: Number(v.price) });
-      }
-    });
-  }
-
-  if (item.prices) {
-    if (Array.isArray(item.prices)) {
-      item.prices.forEach((p) => {
-        if (!p || typeof p.price !== "number" || p.price <= 0) return;
-        const normSize = normalizeCupSizeKey(p.size) || p.size.trim();
-        if (!seen.has(normSize)) {
-          seen.add(normSize);
-          result.push({ size: normSize, price: Number(p.price) });
-        }
-      });
-    } else if (typeof item.prices === "object") {
-      Object.entries(item.prices).forEach(([sz, pr]) => {
-        if (typeof pr !== "number" || pr <= 0) return;
-        const normSize = normalizeCupSizeKey(sz) || sz.trim();
-        if (!seen.has(normSize)) {
-          seen.add(normSize);
-          result.push({ size: normSize, price: Number(pr) });
-        }
-      });
-    }
-  }
-
-  return result;
-}
-
-export function resolveItemVariationPrice(
-  item: PreviewCatalogItem,
-  selectedSize: CupSizeLabel,
-  allStagedDrinks: StagedMenuItem[]
-): number {
-  const targetKey = normalizeCupSizeKey(selectedSize);
-
-  // 1. Direct lookup on active item's variations array
-  const directMatch = item.variations.find(
-    (v) => normalizeCupSizeKey(v.size) === targetKey
-  );
-  if (
-    directMatch &&
-    typeof directMatch.price === "number" &&
-    directMatch.price > 0
-  ) {
-    return directMatch.price;
-  }
-
-  // 2. Lookup on matching stagedItems record (including any item.prices field)
-  const cleanTargetName = item.name
-    .toLowerCase()
-    .replace(/^(8\s*oz|12\s*oz|16\s*oz|20\s*oz|24\s*oz|32\s*oz)\s+/i, "")
-    .trim();
-  const stagedDrink = allStagedDrinks.find((d) => {
-    const cleanDrinkName = d.name
-      .toLowerCase()
-      .replace(/^(8\s*oz|12\s*oz|16\s*oz|20\s*oz|24\s*oz|32\s*oz)\s+/i, "")
-      .trim();
-    return d.id === item.id || cleanDrinkName === cleanTargetName;
-  });
-
-  if (stagedDrink) {
-    const stagedVars = extractItemVariations(
-      stagedDrink as StagedMenuItem & {
-        prices?: Record<string, number> | Array<{ size: string; price: number }>;
-      }
-    );
-    const stagedMatch = stagedVars.find(
-      (v) => normalizeCupSizeKey(v.size) === targetKey
-    );
-    if (
-      stagedMatch &&
-      typeof stagedMatch.price === "number" &&
-      stagedMatch.price > 0
-    ) {
-      return stagedMatch.price;
-    }
-  }
-
-  // 3. Check if a sibling drink in the same staged catalog with the same starting price defines an exact variation for this size
-  const siblingWithSameBase = allStagedDrinks.find((d) => {
-    const vars = extractItemVariations(d);
-    const firstVar = vars[0];
-    return (
-      firstVar &&
-      Math.abs(firstVar.price - item.basePrice) < 0.01 &&
-      vars.some((v) => normalizeCupSizeKey(v.size) === targetKey)
-    );
-  });
-  if (siblingWithSameBase) {
-    const siblingVar = extractItemVariations(siblingWithSameBase).find(
-      (v) => normalizeCupSizeKey(v.size) === targetKey
-    );
-    if (siblingVar && siblingVar.price > 0) {
-      return siblingVar.price;
-    }
-  }
-
-  // 4. Fallback to the item's base price without artificial hardcoded sizeIndex offsets
-  return item.basePrice;
-}
-
-export function getStagedModifierUpchargeDollars(
-  mod: StagedModifierOption & { price?: number; upchargeDollars?: number }
-): number | null {
-  if (typeof mod.upchargeDollars === "number" && mod.upchargeDollars > 0) {
-    return Number(mod.upchargeDollars.toFixed(2));
-  }
-  if (typeof mod.price === "number" && mod.price > 0) {
-    return Number(mod.price.toFixed(2));
-  }
-  if (typeof mod.unitCostCents === "number" && mod.unitCostCents > 0) {
-    if (mod.vendorName === "Menu Board" || mod.unitCostCents <= 450) {
-      return Number((mod.unitCostCents / 100).toFixed(2));
-    }
-  }
-  return null;
-}
-
-export function deriveModifierPricingFromStage(
-  modifiers: StagedModifierOption[] = [],
-  merchantSlug = ""
-): ModifierPricingRules {
-  const activeMods = modifiers.filter((m) => m.included !== false);
-  const isCastNBlast = /cast[-_\s]*n[-_\s]*blast/i.test(merchantSlug);
-  const hasCastNBlastModSignature = activeMods.some((m) =>
-    /^(alternative\s*milk|extra\s*sweet)$/i.test(m.name.trim())
-  );
-
-  let altMilkUpchargeDollars =
-    isCastNBlast || hasCastNBlastModSignature
-      ? 1.0
-      : DEFAULT_MODIFIER_PRICING.altMilkUpchargeDollars;
-  let extraShotDollars =
-    isCastNBlast || hasCastNBlastModSignature
-      ? 0.5
-      : DEFAULT_MODIFIER_PRICING.extraShotDollars;
-  let syrupSauceAddOnDollars =
-    isCastNBlast || hasCastNBlastModSignature
-      ? 0.75
-      : DEFAULT_MODIFIER_PRICING.syrupSauceAddOnDollars;
-
-  for (const mod of activeMods) {
-    const price = getStagedModifierUpchargeDollars(mod);
-    if (price === null) continue;
-    const clean = mod.name.trim();
-    const group = (mod.targetGroup || "").toLowerCase();
-
-    if (
-      /\b(alternative\s*milk|alt\s*milk|milk|dairy|oat|almond|coconut|soy|breve)\b/i.test(
-        clean
-      ) ||
-      group.includes("milk") ||
-      group.includes("dairy")
-    ) {
-      altMilkUpchargeDollars = price;
-    } else if (/\b(extra\s*shot|shot|shots|espresso\s*shot)\b/i.test(clean)) {
-      extraShotDollars = price;
-    } else if (
-      /\b(extra\s*sweet|sweet|syrup|sauce|white\s*chocolate|white\s*choc|mocha|caramel|vanilla|chai|flavor)\b/i.test(
-        clean
-      ) ||
-      group.includes("syrup") ||
-      group.includes("sauce")
-    ) {
-      syrupSauceAddOnDollars = price;
-    }
-  }
-
-  return {
-    altMilkUpchargeDollars,
-    extraShotDollars,
-    syrupSauceAddOnDollars,
-  };
-}
-
-export function resolveModifierOptionUpcharge(
-  optionName: string,
-  groupLabel: string,
-  stagedModifiers: StagedModifierOption[],
-  rulesPricing: ModifierPricingRules
-): number {
-  const cleanOpt = optionName.trim().toLowerCase();
-  const matchedMod = stagedModifiers.find(
-    (m) => m.name.trim().toLowerCase() === cleanOpt
-  );
-  if (matchedMod) {
-    const explicitPrice = getStagedModifierUpchargeDollars(matchedMod);
-    if (explicitPrice !== null) {
-      return explicitPrice;
-    }
-  }
-
-  if (/\b(extra\s*shot|shot|shots|espresso\s*shot)\b/i.test(cleanOpt)) {
-    return rulesPricing.extraShotDollars;
-  }
-  if (
-    groupLabel === "Dairy Options" ||
-    /\b(alternative\s*milk|alt\s*milk|milk|dairy|oat|almond|coconut|soy|breve|cream)\b/i.test(
-      cleanOpt
-    )
-  ) {
-    return rulesPricing.altMilkUpchargeDollars;
-  }
-  return rulesPricing.syrupSauceAddOnDollars;
 }
 
 export default function OnboardingRulesStepPage() {

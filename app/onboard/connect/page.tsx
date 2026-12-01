@@ -5,42 +5,21 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   INTAKE_STAGE_STORAGE_KEY,
+  RULES_CONFIG_STORAGE_KEY,
   toSlug,
   readSavedSessionsFromStorage,
   restoreSessionToActiveStage,
   clearActiveStageAndRulesFromStorage,
+  getPosAuthStorageKey,
   type IntakeStageData,
   type OnboardingSession,
-} from "@/app/onboard/intake/page";
-import {
-  RULES_CONFIG_STORAGE_KEY,
   type BusinessRulesConfig,
-} from "@/app/onboard/rules/page";
+  type PosProvider,
+  type AuthModalTab,
+  type CatalogPingSnapshot,
+  type PosAuthRecord,
+} from "@/app/lib/pipeline-store";
 import PipelineHeader from "@/app/components/PipelineHeader";
-
-export type PosProvider = "square" | "clover";
-export type AuthModalTab = "token" | "oauth";
-
-export interface CatalogPingSnapshot {
-  totalObjects: number;
-  itemsCount: number;
-  categoriesCount: number;
-  modifierListsCount: number;
-  verifiedAt: string;
-}
-
-export interface PosAuthRecord {
-  provider: PosProvider;
-  merchantSlug: string;
-  accessToken: string;
-  authMethod: AuthModalTab;
-  connectedAt: string;
-  catalogSnapshot?: CatalogPingSnapshot;
-}
-
-export function getPosAuthStorageKey(merchantSlug: string): string {
-  return `barmaid_pos_auth_${merchantSlug || "unassigned"}`;
-}
 
 interface CatalogPingApiResponse {
   success?: boolean;
