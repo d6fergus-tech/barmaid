@@ -1,11 +1,13 @@
 # BarMaid Architecture & Agent Continuity Guide
 
 <!-- BEGIN:nextjs-agent-rules -->
+
 # This is NOT the Next.js you know
 
 This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` (resolved from this file's directory; in monorepos the `next` package may not be visible from the repo root) before writing any code. Heed deprecation notices.
 
 This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
+
 <!-- END:nextjs-agent-rules -->
 
 ---
@@ -153,3 +155,21 @@ app/
 ### 6. Next Up (Resume Target)
 - Conduct end-to-end verification of `Step 5: Review & Deploy` (`/onboard/review`).
 - Validate final catalog payload structure for Square Catalog API sync and Supabase multi-tenant push.
+
+
+---
+
+## Session Update: November 30, 2026 — Milestone v0.92-live-step5-sync-complete
+
+### 1. Milestone `v0.91-build-blocker-resolved`
+- Extracted shared types, storage keys, taxonomy normalizers, and session/pricing helpers into `app/lib/pipeline-store.ts` so Next.js 16 App Router pages export only valid page components, resolving `TS2344` route type compilation errors.
+
+### 2. Milestone `v0.92-live-step5-sync-complete`
+- **Shared Supabase Setup:** Installed `@supabase/supabase-js`, configured shared SipCash Supabase credentials in `.env.local` alongside a safe placeholder `.env.example` template, and added the server-only `service_role` client and SipCash table interfaces at `app/lib/supabase-admin.ts`.
+- **Dual-Mode Sync Endpoint (`POST /api/catalog/sync`):** Built `app/api/catalog/sync/route.ts` enforcing strict lowercase `merchant_slug` scoping (`HTTP 400` on missing/`unassigned` slugs), mapping BarMaid's 6 families onto SipCash's 6 canonical categories (`Hot Espresso`, `Iced Coffee`, `Blended`, `Teas`, `Energy Drinks`, `Bakery`), converting cup sizes into required single-select `modifier_groups` (`Hot Cup Sizes` / `Cold / Iced Cup Sizes`) with integer `price_delta_cents`, and supporting two deploy modes:
+  - `"sipcash-only"` (**Read-Only Square**): Leaves the POS register completely untouched while upserting `merchants`, `modifier_groups`, `modifiers`, `menu_items` (preserving existing `square_id` and `square_variation_id` mappings), and `menu_item_modifier_groups` in Supabase.
+  - `"square-and-sipcash"` (**Full Square Update + SipCash Sync**): Batch-upserts items, cup-size variations, and modifier lists to Square Cloud v2 (`/v2/catalog/batch-upsert`), maps returned Square IDs back onto catalog rows, and syncs the canonical catalog to Supabase.
+- **Step 5 Live UI (`app/onboard/review/page.tsx`):** Replaced the simulated timeout mock with a prominent dual-mode selector, real `POST /api/catalog/sync` dispatch, live sync counters (`Menu Items`, `Mod Groups`, `Modifiers`, `Group Links`, `Square Objects`), warning callouts, and error recovery controls.
+
+### 3. Next Up (Resume Target)
+- Run a live end-to-end test in `"sipcash-only"` mode with an isolated test merchant slug (such as `konowac-coffee`) and verify the synced rows in Supabase and SipCash.
