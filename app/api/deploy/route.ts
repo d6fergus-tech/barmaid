@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
+import { requireOperatorAuth } from '@/app/lib/operator-auth';
 
-export async function POST() {
+export async function POST(request: Request) {
+  const auth = requireOperatorAuth(request);
+  if (!auth.ok) return auth.response;
+
   try {
     const squareToken = process.env.SQUARE_ACCESS_TOKEN;
     if (!squareToken) {

@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { GoogleGenAI, Type } from "@google/genai";
+import { requireOperatorAuth } from "@/app/lib/operator-auth";
 
 export async function POST(req: NextRequest) {
+  const auth = requireOperatorAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -10,11 +10,15 @@ import {
   readSavedSessionsFromStorage,
   restoreSessionToActiveStage,
   clearActiveStageAndRulesFromStorage,
-  getPosAuthStorageKey,
+  readSanitizedPosAuthMetadata,
+  removePosAuthMetadata,
+  isValidAssignedMerchantSlug,
+  computePipelineReadiness,
   type IntakeStageData,
   type OnboardingSession,
   type BusinessRulesConfig,
   type PosAuthRecord,
+  type PosProvider,
 } from "@/app/lib/pipeline-store";
 import PipelineHeader from "@/app/components/PipelineHeader";
 
@@ -32,6 +36,12 @@ interface CatalogSyncApiResponse {
   syncedLinks?: number;
   squareObjectsUpserted?: number;
   warnings?: string[];
+  audit?: {
+    auditId: string;
+    timestamp: string;
+    operatorIdentity: string;
+    authMethod: string;
+  };
   error?: string;
 }
 
@@ -46,6 +56,27 @@ export default function OnboardingReviewAndSyncPage() {
   const [savedSessions, setSavedSessions] = useState<OnboardingSession[]>([]);
 
   const [deployMode, setDeployMode] = useState<DeployMode>("sipcash-only");
+  const [confirmSquarePush, setConfirmSquarePush] = useState<boolean>(false);
+  const [operatorSession, setOperatorSession] = useState<{
+    checked: boolean;
+    authenticated: boolean;
+    operatorId: string | null;
+  }>({
+    checked: false,
+    authenticated: false,
+    operatorId: null,
+  });
+  const [serverPosStatus, setServerPosStatus] = useState<{
+    checked: boolean;
+    connected: boolean;
+    provider: PosProvider | null;
+    maskedToken: string | null;
+  }>({
+    checked: false,
+    connected: false,
+    provider: null,
+    maskedToken: null,
+  });
   const [syncState, setSyncState] = useState<SyncUiState>("idle");
   const [syncMessage, setSyncMessage] = useState<string>("");
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -120,12 +151,7 @@ export default function OnboardingReviewAndSyncPage() {
         "unassigned";
 
       if (slug && slug !== "unassigned") {
-        const authKey = getPosAuthStorageKey(slug);
-        const rawAuth =
-          localStorage.getItem(authKey) || sessionStorage.getItem(authKey);
-        if (rawAuth) {
-          setPosAuth(JSON.parse(rawAuth) as PosAuthRecord);
-        }
+        setPosAuth(readSanitizedPosAuthMetadata(slug));
       }
     } catch {
       // Ignore storage errors
@@ -141,6 +167,108 @@ export default function OnboardingReviewAndSyncPage() {
         ""
     ) ||
     "unassigned";
+
+  const hasValidSlug = isValidAssignedMerchantSlug(resolvedSlug);
+
+  // Reset explicit Square live push confirmation whenever target tenant or deploy mode changes
+  useEffect(() => {
+    setConfirmSquarePush(false);
+  }, [deployMode, resolvedSlug]);
+
+  const verifyLiveAuthAndPosState = useCallback(async () => {
+    let isOpAuthed = false;
+    try {
+      const opRes = await fetch("/api/operator/session", { cache: "no-store" });
+      const opData = (await opRes.json().catch(() => null)) as {
+        authenticated?: boolean;
+        operatorId?: string | null;
+      } | null;
+      isOpAuthed = Boolean(opData?.authenticated);
+      setOperatorSession({
+        checked: true,
+        authenticated: isOpAuthed,
+        operatorId:
+          typeof opData?.operatorId === "string" ? opData.operatorId : null,
+      });
+    } catch {
+      setOperatorSession((prev) => ({ ...prev, checked: true }));
+    }
+
+    if (!hasValidSlug) {
+      setServerPosStatus({
+        checked: true,
+        connected: false,
+        provider: null,
+        maskedToken: null,
+      });
+      return;
+    }
+
+    if (!isOpAuthed) {
+      setServerPosStatus({
+        checked: true,
+        connected: false,
+        provider: null,
+        maskedToken: null,
+      });
+      return;
+    }
+
+    try {
+      const posRes = await fetch(
+        `/api/pos/connect?merchant_slug=${encodeURIComponent(resolvedSlug)}`,
+        { cache: "no-store" }
+      );
+      if (!posRes.ok) {
+        setServerPosStatus({
+          checked: true,
+          connected: false,
+          provider: null,
+          maskedToken: null,
+        });
+        return;
+      }
+      const posData = (await posRes.json().catch(() => null)) as {
+        connected?: boolean;
+        provider?: PosProvider;
+        maskedToken?: string;
+      } | null;
+
+      if (posData?.connected && (posData.provider === "square" || posData.provider === "clover")) {
+        setServerPosStatus({
+          checked: true,
+          connected: true,
+          provider: posData.provider,
+          maskedToken: posData.maskedToken || posAuth?.maskedToken || "••••••••••••",
+        });
+      } else {
+        removePosAuthMetadata(resolvedSlug);
+        setPosAuth(null);
+        setServerPosStatus({
+          checked: true,
+          connected: false,
+          provider: null,
+          maskedToken: null,
+        });
+      }
+    } catch {
+      setServerPosStatus((prev) => ({ ...prev, checked: true }));
+    }
+  }, [hasValidSlug, posAuth?.maskedToken, resolvedSlug]);
+
+  useEffect(() => {
+    void verifyLiveAuthAndPosState();
+    const handleAuthChanged = () => {
+      void verifyLiveAuthAndPosState();
+    };
+    window.addEventListener("barmaid-operator-auth-changed", handleAuthChanged);
+    return () => {
+      window.removeEventListener(
+        "barmaid-operator-auth-changed",
+        handleAuthChanged
+      );
+    };
+  }, [verifyLiveAuthAndPosState]);
 
   const resolvedDba =
     stageData?.storeProfile?.dbaName ||
@@ -178,10 +306,78 @@ export default function OnboardingReviewAndSyncPage() {
     0
   );
 
+  const totalPublishableItems = drinksCount + retailCount;
+  const livePosConnected =
+    hasValidSlug &&
+    serverPosStatus.connected &&
+    Boolean(serverPosStatus.provider);
+  const livePosProvider = livePosConnected ? serverPosStatus.provider : null;
+  const liveMaskedToken = livePosConnected
+    ? serverPosStatus.maskedToken || posAuth?.maskedToken || "••••••••••••"
+    : null;
+  const isSquareConnected = livePosConnected && livePosProvider === "square";
+
+  const liveVerifiedPosAuth: PosAuthRecord | null =
+    livePosConnected && livePosProvider
+      ? posAuth && posAuth.provider === livePosProvider
+        ? posAuth
+        : {
+            provider: livePosProvider,
+            merchantSlug: resolvedSlug,
+            maskedToken: liveMaskedToken || "••••••••••••",
+            authMethod: "token",
+            connectedAt: new Date().toISOString(),
+          }
+      : null;
+
+  const readinessSnapshot = computePipelineReadiness({
+    merchantSlug: resolvedSlug,
+    stageData,
+    rulesConfig,
+    posAuth: liveVerifiedPosAuth,
+    syncCompleted: syncState === "complete",
+  });
+
+  const publishBlockers: string[] = [];
+  if (!hasValidSlug) {
+    publishBlockers.push(
+      "Merchant slug is unassigned — set DBA / Trade Name in Step 1."
+    );
+  }
+  if (totalPublishableItems <= 0) {
+    publishBlockers.push(
+      "Catalog item count is 0 — stage at least 1 drink, food, or retail item in Step 1."
+    );
+  }
+  if (deployMode === "square-and-sipcash" && !isSquareConnected) {
+    publishBlockers.push(
+      !operatorSession.authenticated && posAuth?.provider === "square"
+        ? "Unlock Operator Session in the top bar to verify the Square POS session."
+        : "Square POS is not connected — authorize Square in Step 3 or switch to SipCash Only mode."
+    );
+  }
+  if (
+    deployMode === "square-and-sipcash" &&
+    isSquareConnected &&
+    !confirmSquarePush
+  ) {
+    publishBlockers.push(
+      "Confirm the live Square catalog batch-upsert checkbox below before pushing to Square POS."
+    );
+  }
+
+  const canPublish =
+    hasValidSlug &&
+    totalPublishableItems > 0 &&
+    (deployMode === "sipcash-only" ||
+      (isSquareConnected && confirmSquarePush)) &&
+    syncState !== "syncing";
+
   const handleFastSwitchClient = (val: string) => {
     setSyncState("idle");
     setSyncError(null);
     setSyncSummary(null);
+    setConfirmSquarePush(false);
 
     if (val === "__new__") {
       clearActiveStageAndRulesFromStorage();
@@ -204,18 +400,7 @@ export default function OnboardingReviewAndSyncPage() {
           restored.storeProfile.dbaName || restored.storeProfile.legalName || ""
         ) ||
         "unassigned";
-      const authKey = getPosAuthStorageKey(nextSlug);
-      const rawAuth =
-        localStorage.getItem(authKey) || sessionStorage.getItem(authKey);
-      if (rawAuth) {
-        try {
-          setPosAuth(JSON.parse(rawAuth) as PosAuthRecord);
-        } catch {
-          setPosAuth(null);
-        }
-      } else {
-        setPosAuth(null);
-      }
+      setPosAuth(readSanitizedPosAuthMetadata(nextSlug));
     }
   };
 
@@ -223,10 +408,34 @@ export default function OnboardingReviewAndSyncPage() {
     setSyncError(null);
     setSyncSummary(null);
 
-    if (!resolvedSlug || resolvedSlug === "unassigned") {
+    if (!hasValidSlug) {
       setSyncState("error");
       setSyncError(
         "Cannot deploy with an unassigned merchant_slug. Return to Step 1 (Document Intake) and set the shop's DBA / Trade Name first."
+      );
+      return;
+    }
+
+    if (totalPublishableItems <= 0) {
+      setSyncState("error");
+      setSyncError(
+        "Cannot deploy an empty catalog (0 items). Stage at least 1 drink, food, or retail item in Step 1 first."
+      );
+      return;
+    }
+
+    if (deployMode === "square-and-sipcash" && !isSquareConnected) {
+      setSyncState("error");
+      setSyncError(
+        "Square POS must be actively connected in Step 3 before running Full Square Update + SipCash Sync."
+      );
+      return;
+    }
+
+    if (deployMode === "square-and-sipcash" && !confirmSquarePush) {
+      setSyncState("error");
+      setSyncError(
+        "Explicit Square live push confirmation is required before modifying the shop's Square POS catalog."
       );
       return;
     }
@@ -317,6 +526,7 @@ export default function OnboardingReviewAndSyncPage() {
         savedSessions={savedSessions}
         onSwitchClient={handleFastSwitchClient}
         subtitle="Step 5: Review & Canonical Cloud Sync"
+        stepStatuses={readinessSnapshot.stepStatuses}
       />
 
       {/* Main Content */}
@@ -364,17 +574,33 @@ export default function OnboardingReviewAndSyncPage() {
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Canonical merchant_slug:</span>
-                <span className="font-mono font-bold text-amber-400">
+                <span
+                  className={`font-mono font-bold ${
+                    hasValidSlug ? "text-amber-400" : "text-rose-400"
+                  }`}
+                >
                   {resolvedSlug}
                 </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">POS Handshake:</span>
-                <span className="font-mono text-emerald-400">
-                  {posAuth
-                    ? `${posAuth.provider.toUpperCase()} Verified`
-                    : "Server Env / Read-Only Ready"}
-                </span>
+                {livePosConnected ? (
+                  <span className="font-mono text-emerald-400">
+                    {livePosProvider?.toUpperCase()} Verified ({liveMaskedToken})
+                  </span>
+                ) : !operatorSession.authenticated && posAuth ? (
+                  <span className="font-mono text-amber-300">
+                    Pending Operator Auth Unlock
+                  </span>
+                ) : deployMode === "square-and-sipcash" ? (
+                  <span className="font-mono text-rose-400">
+                    Not Connected (Square Auth Required)
+                  </span>
+                ) : (
+                  <span className="font-mono text-slate-400">
+                    Not Connected (SipCash-Only Available)
+                  </span>
+                )}
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Studio Grid Layout:</span>
@@ -383,7 +609,7 @@ export default function OnboardingReviewAndSyncPage() {
                     ? `${studioTileCount} Assigned Tiles (${
                         rulesConfig?.activeLayoutTemplate || "FAST-CASH"
                       })`
-                    : "Standard Canonical Mapping"}
+                    : "0 Assigned Tiles (Canonical Order)"}
                 </span>
               </div>
             </div>
@@ -426,6 +652,242 @@ export default function OnboardingReviewAndSyncPage() {
                   {suppliesCount}
                 </p>
               </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Truthful Pre-Flight Deployment Checklist */}
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+            <div>
+              <h2 className="text-base font-bold text-white">
+                Pre-Flight Deployment Checklist
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Live readiness gates evaluated against your staged catalog,
+                tenant slug, operator session, and selected POS sync target.
+              </p>
+            </div>
+            <span
+              className={`text-[11px] font-mono font-bold px-2.5 py-1 rounded-lg border ${
+                canPublish
+                  ? "bg-emerald-950/70 border-emerald-700/60 text-emerald-300"
+                  : "bg-rose-950/60 border-rose-700/60 text-rose-300"
+              }`}
+            >
+              {canPublish
+                ? "✓ Pre-Flight Passed"
+                : `✕ ${publishBlockers.length} Gate${
+                    publishBlockers.length === 1 ? "" : "s"
+                  } Blocking Publish`}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            {/* Gate 1: Merchant Slug */}
+            <div
+              className={`rounded-xl p-3.5 border ${
+                hasValidSlug
+                  ? "bg-emerald-950/25 border-emerald-800/60"
+                  : "bg-rose-950/35 border-rose-800/70"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-mono uppercase text-slate-400">
+                  1. Merchant Slug
+                </span>
+                <span
+                  className={`h-5 w-5 rounded-full flex items-center justify-center text-[11px] font-bold ${
+                    hasValidSlug
+                      ? "bg-emerald-500 text-slate-950"
+                      : "bg-rose-500 text-slate-950"
+                  }`}
+                >
+                  {hasValidSlug ? "✓" : "✕"}
+                </span>
+              </div>
+              <p
+                className={`font-mono font-bold mt-1.5 ${
+                  hasValidSlug ? "text-emerald-300" : "text-rose-300"
+                }`}
+              >
+                {hasValidSlug ? resolvedSlug : "unassigned"}
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                {hasValidSlug ? (
+                  "Valid lowercase tenant scope."
+                ) : (
+                  <Link
+                    href="/onboard/intake"
+                    className="text-amber-400 hover:underline font-semibold"
+                  >
+                    Set DBA in Step 1 →
+                  </Link>
+                )}
+              </p>
+            </div>
+
+            {/* Gate 2: Catalog Item Count */}
+            <div
+              className={`rounded-xl p-3.5 border ${
+                totalPublishableItems > 0
+                  ? "bg-emerald-950/25 border-emerald-800/60"
+                  : "bg-rose-950/35 border-rose-800/70"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-mono uppercase text-slate-400">
+                  2. Catalog Items
+                </span>
+                <span
+                  className={`h-5 w-5 rounded-full flex items-center justify-center text-[11px] font-bold ${
+                    totalPublishableItems > 0
+                      ? "bg-emerald-500 text-slate-950"
+                      : "bg-rose-500 text-slate-950"
+                  }`}
+                >
+                  {totalPublishableItems > 0 ? "✓" : "✕"}
+                </span>
+              </div>
+              <p
+                className={`font-mono font-bold mt-1.5 ${
+                  totalPublishableItems > 0
+                    ? "text-emerald-300"
+                    : "text-rose-300"
+                }`}
+              >
+                {totalPublishableItems} Publishable{" "}
+                {totalPublishableItems === 1 ? "Item" : "Items"}
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                {totalPublishableItems > 0 ? (
+                  `${drinksCount} drinks/food + ${retailCount} retail`
+                ) : (
+                  <Link
+                    href={`/onboard/intake?merchant=${encodeURIComponent(
+                      resolvedSlug
+                    )}`}
+                    className="text-amber-400 hover:underline font-semibold"
+                  >
+                    Stage items in Step 1 →
+                  </Link>
+                )}
+              </p>
+            </div>
+
+            {/* Gate 3: POS Connection */}
+            <div
+              className={`rounded-xl p-3.5 border ${
+                deployMode === "square-and-sipcash"
+                  ? isSquareConnected
+                    ? "bg-emerald-950/25 border-emerald-800/60"
+                    : "bg-rose-950/35 border-rose-800/70"
+                  : livePosConnected
+                  ? "bg-emerald-950/25 border-emerald-800/60"
+                  : "bg-slate-950/80 border-slate-800"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-mono uppercase text-slate-400">
+                  3. POS Connection
+                </span>
+                <span
+                  className={`h-5 w-5 rounded-full flex items-center justify-center text-[11px] font-bold ${
+                    deployMode === "square-and-sipcash"
+                      ? isSquareConnected
+                        ? "bg-emerald-500 text-slate-950"
+                        : "bg-rose-500 text-slate-950"
+                      : livePosConnected
+                      ? "bg-emerald-500 text-slate-950"
+                      : "bg-slate-800 text-slate-400"
+                  }`}
+                >
+                  {deployMode === "square-and-sipcash"
+                    ? isSquareConnected
+                      ? "✓"
+                      : "✕"
+                    : livePosConnected
+                    ? "✓"
+                    : "○"}
+                </span>
+              </div>
+              <p
+                className={`font-mono font-bold mt-1.5 ${
+                  deployMode === "square-and-sipcash"
+                    ? isSquareConnected
+                      ? "text-emerald-300"
+                      : "text-rose-300"
+                    : livePosConnected
+                    ? "text-emerald-300"
+                    : "text-slate-300"
+                }`}
+              >
+                {isSquareConnected
+                  ? `Square (${liveMaskedToken})`
+                  : livePosConnected
+                  ? `${livePosProvider?.toUpperCase()} (${liveMaskedToken})`
+                  : "Not Connected"}
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                {deployMode === "square-and-sipcash" ? (
+                  isSquareConnected ? (
+                    "Verified for Square v2 batch upsert."
+                  ) : (
+                    <Link
+                      href={`/onboard/connect?merchant=${encodeURIComponent(
+                        resolvedSlug
+                      )}`}
+                      className="text-amber-400 hover:underline font-semibold"
+                    >
+                      Connect Square in Step 3 →
+                    </Link>
+                  )
+                ) : (
+                  "Optional in SipCash-Only mode."
+                )}
+              </p>
+            </div>
+
+            {/* Gate 4: Operator Auth */}
+            <div
+              className={`rounded-xl p-3.5 border ${
+                operatorSession.authenticated
+                  ? "bg-emerald-950/25 border-emerald-800/60"
+                  : "bg-amber-950/35 border-amber-800/70"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-mono uppercase text-slate-400">
+                  4. Operator Session
+                </span>
+                <span
+                  className={`h-5 w-5 rounded-full flex items-center justify-center text-[11px] font-bold ${
+                    operatorSession.authenticated
+                      ? "bg-emerald-500 text-slate-950"
+                      : "bg-amber-500 text-slate-950"
+                  }`}
+                >
+                  {operatorSession.authenticated ? "✓" : "!"}
+                </span>
+              </div>
+              <p
+                className={`font-mono font-bold mt-1.5 ${
+                  operatorSession.authenticated
+                    ? "text-emerald-300"
+                    : "text-amber-300"
+                }`}
+              >
+                {operatorSession.authenticated
+                  ? `Unlocked (${operatorSession.operatorId || "operator"})`
+                  : !operatorSession.checked
+                  ? "Checking..."
+                  : "Session Locked"}
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                {operatorSession.authenticated
+                  ? "Authorized for /api/catalog/sync."
+                  : "Unlock via top bar before sync."}
+              </p>
             </div>
           </div>
         </div>
@@ -564,13 +1026,81 @@ export default function OnboardingReviewAndSyncPage() {
                   </>
                 )}
               </p>
+              {deployMode === "square-and-sipcash" && (
+                <div className="max-w-xl mx-auto text-left bg-amber-950/40 border border-amber-500/50 rounded-xl p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-mono uppercase font-bold text-amber-300">
+                      Explicit Square Live Write Confirmation Required
+                    </span>
+                    <span
+                      className={`text-[10px] font-mono px-2 py-0.5 rounded ${
+                        isSquareConnected
+                          ? "bg-emerald-950/80 text-emerald-300 border border-emerald-700/60"
+                          : "bg-rose-950/80 text-rose-300 border border-rose-700/60"
+                      }`}
+                    >
+                      {isSquareConnected
+                        ? `Square Connected (${liveMaskedToken})`
+                        : "Square Not Connected"}
+                    </span>
+                  </div>
+                  <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={confirmSquarePush}
+                      disabled={!isSquareConnected}
+                      onChange={(e) => setConfirmSquarePush(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 rounded border-amber-400 bg-slate-950 text-amber-500 focus:ring-amber-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    />
+                    <span className="leading-relaxed">
+                      I explicitly confirm pushing{" "}
+                      <strong className="text-white">
+                        {totalPublishableItems} catalog items
+                      </strong>{" "}
+                      and{" "}
+                      <strong className="text-white">
+                        {modifiersCount} modifiers
+                      </strong>{" "}
+                      to live{" "}
+                      <strong className="text-amber-300">
+                        Square Cloud v2
+                      </strong>{" "}
+                      for{" "}
+                      <code className="font-mono text-amber-300">
+                        {resolvedSlug}
+                      </code>
+                      .
+                    </span>
+                  </label>
+                </div>
+              )}
+
+              {publishBlockers.length > 0 && (
+                <div
+                  role="alert"
+                  className="max-w-xl mx-auto text-left bg-rose-950/40 border border-rose-800/70 rounded-xl p-3.5 space-y-1.5"
+                >
+                  <p className="text-[11px] font-mono uppercase font-bold text-rose-300">
+                    Publish Disabled — Complete Required Guardrails:
+                  </p>
+                  <ul className="list-disc list-inside text-xs text-rose-200/90 space-y-0.5">
+                    {publishBlockers.map((reason, idx) => (
+                      <li key={idx}>{reason}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               <button
                 type="button"
+                disabled={!canPublish}
                 onClick={handleExecuteCanonicalSync}
-                className={`px-8 py-3.5 rounded-xl font-extrabold text-sm transition shadow-lg cursor-pointer ${
-                  deployMode === "square-and-sipcash"
-                    ? "bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-amber-500/20"
-                    : "bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-emerald-500/20"
+                className={`px-8 py-3.5 rounded-xl font-extrabold text-sm transition shadow-lg ${
+                  !canPublish
+                    ? "bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed shadow-none"
+                    : deployMode === "square-and-sipcash"
+                    ? "bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-amber-500/20 cursor-pointer"
+                    : "bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-emerald-500/20 cursor-pointer"
                 }`}
               >
                 {deployMode === "square-and-sipcash"
@@ -606,11 +1136,17 @@ export default function OnboardingReviewAndSyncPage() {
                   {syncError}
                 </p>
               </div>
+
               <div className="flex flex-wrap justify-center gap-3 pt-1">
                 <button
                   type="button"
+                  disabled={!canPublish}
                   onClick={handleExecuteCanonicalSync}
-                  className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition cursor-pointer"
+                  className={`px-5 py-2.5 rounded-xl font-bold text-xs transition ${
+                    canPublish
+                      ? "bg-amber-500 hover:bg-amber-400 text-slate-950 cursor-pointer"
+                      : "bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed"
+                  }`}
                 >
                   Retry Sync ({deployMode})
                 </button>
@@ -699,6 +1235,24 @@ export default function OnboardingReviewAndSyncPage() {
                         <li key={idx}>{w}</li>
                       ))}
                     </ul>
+                  </div>
+                )}
+
+                {syncSummary.audit && (
+                  <div className="max-w-2xl mx-auto bg-slate-950/90 border border-slate-800 rounded-xl px-4 py-2.5 text-[11px] font-mono text-slate-400 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      Audit:{" "}
+                      <strong className="text-emerald-400">
+                        {syncSummary.audit.auditId}
+                      </strong>
+                    </span>
+                    <span>
+                      Operator:{" "}
+                      <strong className="text-slate-200">
+                        {syncSummary.audit.operatorIdentity}
+                      </strong>
+                    </span>
+                    <span>{syncSummary.audit.timestamp}</span>
                   </div>
                 )}
 

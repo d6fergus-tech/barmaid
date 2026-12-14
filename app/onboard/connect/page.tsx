@@ -10,7 +10,11 @@ import {
   readSavedSessionsFromStorage,
   restoreSessionToActiveStage,
   clearActiveStageAndRulesFromStorage,
-  getPosAuthStorageKey,
+  readSanitizedPosAuthMetadata,
+  writeSanitizedPosAuthMetadata,
+  removePosAuthMetadata,
+  isValidAssignedMerchantSlug,
+  computePipelineReadiness,
   type IntakeStageData,
   type OnboardingSession,
   type BusinessRulesConfig,
@@ -20,6 +24,16 @@ import {
   type PosAuthRecord,
 } from "@/app/lib/pipeline-store";
 import PipelineHeader from "@/app/components/PipelineHeader";
+
+interface PosConnectApiResponse {
+  success?: boolean;
+  error?: string;
+  provider?: PosProvider;
+  merchantSlug?: string;
+  maskedToken?: string;
+  connectedAt?: string;
+  catalogSnapshot?: CatalogPingSnapshot;
+}
 
 interface CatalogPingApiResponse {
   success?: boolean;
@@ -41,6 +55,8 @@ export default function OnboardingPosConnectStepPage() {
 
   // Active POS connection state scoped by merchant_slug
   const [posAuth, setPosAuth] = useState<PosAuthRecord | null>(null);
+  const [posVerificationLocked, setPosVerificationLocked] =
+    useState<boolean>(false);
 
   // Interactive Modal State
   const [activeModalProvider, setActiveModalProvider] = useState<PosProvider | null>(null);
@@ -98,12 +114,9 @@ export default function OnboardingPosConnectStepPage() {
         "unassigned";
 
       if (slug && slug !== "unassigned") {
-        const authKey = getPosAuthStorageKey(slug);
-        const rawAuth =
-          localStorage.getItem(authKey) || sessionStorage.getItem(authKey);
-        if (rawAuth) {
-          const parsedAuth = JSON.parse(rawAuth) as PosAuthRecord;
-          setPosAuth(parsedAuth);
+        const sanitizedAuth = readSanitizedPosAuthMetadata(slug);
+        if (sanitizedAuth) {
+          setPosAuth(sanitizedAuth);
         }
       }
     } catch {
@@ -122,6 +135,55 @@ export default function OnboardingPosConnectStepPage() {
         ""
     ) ||
     "unassigned";
+
+  const hasValidSlug = isValidAssignedMerchantSlug(resolvedSlug);
+
+  // Verify live server ephemeral POS session so stale client metadata or locked auth never shows a false green badge
+  useEffect(() => {
+    if (!hasValidSlug) {
+      setPosAuth(null);
+      setPosVerificationLocked(false);
+      return;
+    }
+
+    let cancelled = false;
+    const verifyServerPos = () => {
+      fetch(`/api/pos/connect?merchant_slug=${encodeURIComponent(resolvedSlug)}`)
+        .then(async (res) => {
+          if (cancelled) return;
+          if (res.status === 401 || res.status === 403) {
+            setPosVerificationLocked(true);
+            return;
+          }
+          setPosVerificationLocked(false);
+          if (res.ok) {
+            const data = (await res.json().catch(() => null)) as {
+              connected?: boolean;
+            } | null;
+            if (data && data.connected === false) {
+              removePosAuthMetadata(resolvedSlug);
+              setPosAuth(null);
+            } else {
+              setPosAuth(readSanitizedPosAuthMetadata(resolvedSlug));
+            }
+          }
+        })
+        .catch(() => {
+          // Ignore transient network errors
+        });
+    };
+
+    verifyServerPos();
+    window.addEventListener("barmaid-operator-auth-changed", verifyServerPos);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener(
+        "barmaid-operator-auth-changed",
+        verifyServerPos
+      );
+    };
+  }, [resolvedSlug, hasValidSlug]);
 
   const resolvedDba =
     stageData?.storeProfile?.dbaName ||
@@ -152,18 +214,7 @@ export default function OnboardingPosConnectStepPage() {
           restored.storeProfile.dbaName || restored.storeProfile.legalName || ""
         ) ||
         "unassigned";
-      const authKey = getPosAuthStorageKey(nextSlug);
-      const rawAuth =
-        localStorage.getItem(authKey) || sessionStorage.getItem(authKey);
-      if (rawAuth) {
-        try {
-          setPosAuth(JSON.parse(rawAuth) as PosAuthRecord);
-        } catch {
-          setPosAuth(null);
-        }
-      } else {
-        setPosAuth(null);
-      }
+      setPosAuth(readSanitizedPosAuthMetadata(nextSlug));
     }
   };
 
@@ -179,18 +230,13 @@ export default function OnboardingPosConnectStepPage() {
   const enabledSizesCount =
     rulesConfig?.sizeMatrix?.filter((s) => s.enabled).length ?? 0;
 
-  // Open Modal Handler
+  // Open Modal Handler — never pre-populates raw tokens from storage
   const handleOpenAuthModal = (provider: PosProvider) => {
     setActiveModalProvider(provider);
     setActiveModalTab("token");
     setModalError(null);
     setIsVerifying(false);
-
-    if (posAuth && posAuth.provider === provider) {
-      setBearerTokenInput(posAuth.accessToken);
-    } else {
-      setBearerTokenInput("");
-    }
+    setBearerTokenInput("");
 
     if (provider === "square") {
       setOauthClientId(
@@ -205,6 +251,7 @@ export default function OnboardingPosConnectStepPage() {
 
   const handleCloseModal = useCallback(() => {
     if (isVerifying) return;
+    setBearerTokenInput("");
     setActiveModalProvider(null);
     setModalError(null);
   }, [isVerifying]);
@@ -221,116 +268,90 @@ export default function OnboardingPosConnectStepPage() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeModalProvider, handleCloseModal]);
 
-  // Save POS Auth Record scoped to barmaid_pos_auth_{merchantSlug}
+  // Save strictly non-secret POS connection metadata (masked preview + snapshot)
   const persistPosAuth = (record: PosAuthRecord) => {
-    const key = getPosAuthStorageKey(resolvedSlug);
-    const serialized = JSON.stringify(record);
-    try {
-      localStorage.setItem(key, serialized);
-      sessionStorage.setItem(key, serialized);
-    } catch {
-      // Ignore quota errors
-    }
-    setPosAuth(record);
+    const clean = writeSanitizedPosAuthMetadata(resolvedSlug, record);
+    setPosAuth(clean);
   };
 
-  // Disconnect POS
-  const handleDisconnectPos = () => {
-    const key = getPosAuthStorageKey(resolvedSlug);
+  // Disconnect POS (purges server-side ephemeral vault + client metadata)
+  const handleDisconnectPos = async () => {
     try {
-      localStorage.removeItem(key);
-      sessionStorage.removeItem(key);
+      await fetch(
+        `/api/pos/connect?merchant_slug=${encodeURIComponent(resolvedSlug)}`,
+        { method: "DELETE" }
+      );
     } catch {
-      // Ignore
+      // Ignore network disconnect errors
     }
+    removePosAuthMetadata(resolvedSlug);
     setPosAuth(null);
     setSyncActionStatus(null);
   };
 
-  // Verify & Connect (Tab 1: Direct API Access Token)
-  const handleVerifyAndConnect = async (overrideToken?: string) => {
+  // Verify & Connect (Tab 1: Ephemeral Server-Side Bearer Token Handshake)
+  const handleVerifyAndConnect = async () => {
     if (!activeModalProvider) return;
-    const tokenToVerify = (overrideToken ?? bearerTokenInput).trim();
+    const tokenToVerify = bearerTokenInput.trim();
 
     if (!tokenToVerify) {
       setModalError(
-        "Please paste your Bearer Access Token above, or tap 'Use Server Production Token' to verify with the configured environment key."
+        "Paste the merchant's POS Bearer Access Token above to verify and bind an ephemeral server session."
       );
       return;
     }
 
     setIsVerifying(true);
     setModalError(null);
+    // Clear UI input immediately so raw token does not linger in component state
+    setBearerTokenInput("");
 
     try {
-      if (activeModalProvider === "square") {
-        const res = await fetch(
-          `/api/catalog?merchant_slug=${encodeURIComponent(resolvedSlug)}`,
-          {
-            method: "GET",
-            headers: {
-              "x-square-access-token": tokenToVerify,
-            },
-          }
-        );
-
-        const data = (await res.json()) as CatalogPingApiResponse;
-
-        if (!res.ok || !data.success) {
-          throw new Error(
-            data.error ||
-              "Square Catalog API ping failed. Please verify your Bearer Access Token."
-          );
-        }
-
-        const snapshot: CatalogPingSnapshot = {
-          totalObjects: data.totalObjects ?? 0,
-          itemsCount: data.items?.length ?? 0,
-          categoriesCount: data.categories?.length ?? 0,
-          modifierListsCount: data.modifierLists?.length ?? 0,
-          verifiedAt: new Date().toISOString(),
-        };
-
-        const authRecord: PosAuthRecord = {
-          provider: "square",
+      const res = await fetch("/api/pos/connect", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          provider: activeModalProvider,
           merchantSlug: resolvedSlug,
           accessToken: tokenToVerify,
-          authMethod: "token",
-          connectedAt: new Date().toISOString(),
-          catalogSnapshot: snapshot,
-        };
+          stagedCounts: {
+            drinksCount,
+            modifiersCount,
+            retailCount,
+          },
+        }),
+      });
 
-        persistPosAuth(authRecord);
-        setActiveModalProvider(null);
-        setSyncActionStatus(
-          `Square Cloud Catalog verified for ${resolvedSlug}: ${snapshot.itemsCount} items, ${snapshot.categoriesCount} categories, and ${snapshot.modifierListsCount} modifier lists online.`
-        );
-      } else {
-        // Clover REST API verification
-        await new Promise((resolve) => setTimeout(resolve, 650));
-        const snapshot: CatalogPingSnapshot = {
-          totalObjects: drinksCount + modifiersCount + retailCount,
-          itemsCount: drinksCount + retailCount,
-          categoriesCount: 6,
-          modifierListsCount: 4,
-          verifiedAt: new Date().toISOString(),
-        };
+      const data = (await res
+        .json()
+        .catch(() => null)) as PosConnectApiResponse | null;
 
-        const authRecord: PosAuthRecord = {
-          provider: "clover",
-          merchantSlug: resolvedSlug,
-          accessToken: tokenToVerify,
-          authMethod: "token",
-          connectedAt: new Date().toISOString(),
-          catalogSnapshot: snapshot,
-        };
-
-        persistPosAuth(authRecord);
-        setActiveModalProvider(null);
-        setSyncActionStatus(
-          `Clover POS REST Catalog verified for ${resolvedSlug}: ${snapshot.itemsCount} items and ${snapshot.modifierListsCount} modifier groups ready for sync.`
+      if (!res.ok || !data?.success || !data.catalogSnapshot) {
+        throw new Error(
+          data?.error ||
+            "POS catalog handshake failed. Verify your Operator Session is unlocked and the merchant Bearer Access Token is valid."
         );
       }
+
+      const authRecord: PosAuthRecord = {
+        provider: activeModalProvider,
+        merchantSlug: resolvedSlug,
+        maskedToken: data.maskedToken || "••••••••••••",
+        authMethod: "token",
+        connectedAt: data.connectedAt || new Date().toISOString(),
+        catalogSnapshot: data.catalogSnapshot,
+      };
+
+      persistPosAuth(authRecord);
+      setPosVerificationLocked(false);
+      setActiveModalProvider(null);
+      setSyncActionStatus(
+        activeModalProvider === "square"
+          ? `Square Cloud Catalog verified for ${resolvedSlug} (${authRecord.maskedToken}): ${data.catalogSnapshot.itemsCount} items, ${data.catalogSnapshot.categoriesCount} categories, and ${data.catalogSnapshot.modifierListsCount} modifier lists online.`
+          : `Clover POS REST Catalog verified for ${resolvedSlug} (${authRecord.maskedToken}): ${data.catalogSnapshot.itemsCount} items and ${data.catalogSnapshot.modifierListsCount} modifier groups ready for sync.`
+      );
     } catch (err: unknown) {
       const msg =
         err instanceof Error
@@ -342,8 +363,8 @@ export default function OnboardingPosConnectStepPage() {
     }
   };
 
-  // Tab 2: OAuth Cloud Login Redirect
-  const handleOauthRedirect = () => {
+  // Tab 2: OAuth Cloud Login Redirect (gated via authenticated server /api/oauth route)
+  const handleOauthRedirect = async () => {
     if (!activeModalProvider) return;
     const cleanClientId = oauthClientId.trim();
     if (!cleanClientId) {
@@ -351,31 +372,36 @@ export default function OnboardingPosConnectStepPage() {
       return;
     }
 
-    const origin =
-      typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
-    const redirectUri = `${origin}/api/oauth/${activeModalProvider}/callback`;
-
-    if (activeModalProvider === "square") {
-      const scope = encodeURIComponent(
-        "ITEMS_READ ITEMS_WRITE MERCHANT_PROFILE_READ"
+    setModalError(null);
+    try {
+      const res = await fetch(
+        `/api/oauth?provider=${encodeURIComponent(
+          activeModalProvider
+        )}&merchant_slug=${encodeURIComponent(
+          resolvedSlug
+        )}&client_id=${encodeURIComponent(cleanClientId)}`
       );
-      const state = encodeURIComponent(resolvedSlug);
-      const squareOauthUrl = `https://connect.squareup.com/oauth2/authorize?client_id=${encodeURIComponent(
-        cleanClientId
-      )}&scope=${scope}&session=false&state=${state}&redirect_uri=${encodeURIComponent(
-        redirectUri
-      )}`;
-      window.location.href = squareOauthUrl;
-    } else {
-      const state = encodeURIComponent(resolvedSlug);
-      const cloverOauthUrl = `https://www.clover.com/oauth/authorize?client_id=${encodeURIComponent(
-        cleanClientId
-      )}&state=${state}&redirect_uri=${encodeURIComponent(redirectUri)}`;
-      window.location.href = cloverOauthUrl;
+      const data = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        authorizeUrl?: string;
+        error?: string;
+      } | null;
+
+      if (!res.ok || !data?.success || !data.authorizeUrl) {
+        setModalError(
+          data?.error ||
+            "Unable to start OAuth flow. Ensure your Operator Session is unlocked."
+        );
+        return;
+      }
+
+      window.location.href = data.authorizeUrl;
+    } catch {
+      setModalError("Network error while initializing OAuth handshake.");
     }
   };
 
-  // Run Live Catalog Sync / Ping Refresh when Connected
+  // Run Live Catalog Sync / Ping Refresh when Connected (uses server-side ephemeral vault)
   const handleRunLiveCatalogSync = async () => {
     if (!posAuth) return;
     setIsSyncingCatalog(true);
@@ -385,12 +411,7 @@ export default function OnboardingPosConnectStepPage() {
       if (posAuth.provider === "square") {
         const res = await fetch(
           `/api/catalog?merchant_slug=${encodeURIComponent(resolvedSlug)}`,
-          {
-            method: "GET",
-            headers: {
-              "x-square-access-token": posAuth.accessToken,
-            },
-          }
+          { method: "GET" }
         );
         const data = (await res.json()) as CatalogPingApiResponse;
         if (res.ok && data.success) {
@@ -433,8 +454,20 @@ export default function OnboardingPosConnectStepPage() {
     router.push(`/?tab=studio&merchant=${encodeURIComponent(resolvedSlug)}`);
   };
 
-  const isSquareConnected = posAuth?.provider === "square";
-  const isCloverConnected = posAuth?.provider === "clover";
+  const livePosAuth =
+    hasValidSlug && !posVerificationLocked ? posAuth : null;
+  const isSquareConnected = livePosAuth?.provider === "square";
+  const isCloverConnected = livePosAuth?.provider === "clover";
+  const totalPublishableItems = drinksCount + retailCount;
+  const isStageAndRulesReady =
+    hasValidSlug && totalPublishableItems > 0 && enabledSizesCount > 0;
+
+  const readinessSnapshot = computePipelineReadiness({
+    merchantSlug: resolvedSlug,
+    stageData,
+    rulesConfig,
+    posAuth: livePosAuth,
+  });
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans pb-24">
@@ -445,6 +478,7 @@ export default function OnboardingPosConnectStepPage() {
         savedSessions={savedSessions}
         onSwitchClient={handleFastSwitchClient}
         subtitle="Step 3: Cloud POS OAuth Handshake & Catalog Snapshot"
+        stepStatuses={readinessSnapshot.stepStatuses}
         rightSlot={
           <>
             {isSquareConnected && (
@@ -458,6 +492,17 @@ export default function OnboardingPosConnectStepPage() {
               <div className="bg-emerald-950/90 border border-emerald-500/60 text-emerald-300 rounded-full px-3 py-1 text-xs font-bold flex items-center space-x-1.5 shadow-sm shadow-emerald-500/10">
                 <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
                 <span>Clover Connected</span>
+              </div>
+            )}
+
+            {!isSquareConnected && !isCloverConnected && (
+              <div className="bg-slate-900 border border-slate-800 text-slate-400 rounded-full px-3 py-1 text-xs font-mono flex items-center space-x-1.5">
+                <span className="h-2 w-2 rounded-full bg-slate-600" />
+                <span>
+                  {posVerificationLocked
+                    ? "POS Pending Auth Unlock"
+                    : "POS Not Connected"}
+                </span>
               </div>
             )}
           </>
@@ -475,11 +520,16 @@ export default function OnboardingPosConnectStepPage() {
             </p>
           </div>
 
-          {posAuth && (
+          {livePosAuth && (
             <div className="flex items-center space-x-2 bg-emerald-950/50 border border-emerald-500/40 rounded-xl px-3.5 py-2">
               <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
               <span className="text-xs font-bold text-emerald-300">
-                {posAuth.provider === "square" ? "Square Connected" : "Clover Connected"}
+                {livePosAuth.provider === "square"
+                  ? "Square Connected"
+                  : "Clover Connected"}
+              </span>
+              <span className="text-[11px] font-mono text-slate-400">
+                ({livePosAuth.maskedToken})
               </span>
               <button
                 type="button"
@@ -490,17 +540,44 @@ export default function OnboardingPosConnectStepPage() {
               </button>
             </div>
           )}
+
+          {posAuth && posVerificationLocked && (
+            <div className="flex items-center space-x-2 bg-amber-950/50 border border-amber-500/40 rounded-xl px-3.5 py-2">
+              <span className="h-2.5 w-2.5 rounded-full bg-amber-400"></span>
+              <span className="text-xs font-semibold text-amber-200">
+                Unlock Operator Session in top bar to verify POS connection
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Hydrated Stage & Rules Summary */}
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
             <h2 className="text-base font-bold text-white">
-              Ready for Reconciliation ({resolvedSlug})
+              Stage &amp; Rules Readiness ({resolvedSlug})
             </h2>
-            <span className="text-xs font-mono text-emerald-400">
-              {loaded ? "Rules & Stage Verified" : "Loading..."}
-            </span>
+            {!loaded ? (
+              <span className="text-xs font-mono text-slate-400">
+                Loading...
+              </span>
+            ) : !hasValidSlug ? (
+              <span className="text-xs font-mono px-2.5 py-1 rounded-lg bg-rose-950/60 border border-rose-700/60 text-rose-300">
+                ✕ Unassigned Slug — Complete Step 1 Store Identity
+              </span>
+            ) : totalPublishableItems === 0 ? (
+              <span className="text-xs font-mono px-2.5 py-1 rounded-lg bg-amber-950/60 border border-amber-700/60 text-amber-300">
+                ! 0 Catalog Items Staged — Add Menu Items in Step 1
+              </span>
+            ) : !isStageAndRulesReady ? (
+              <span className="text-xs font-mono px-2.5 py-1 rounded-lg bg-amber-950/60 border border-amber-700/60 text-amber-300">
+                ! Cup Sizes Pending — Review Step 2 Business Rules
+              </span>
+            ) : (
+              <span className="text-xs font-mono px-2.5 py-1 rounded-lg bg-emerald-950/60 border border-emerald-700/60 text-emerald-300">
+                ✓ Stage &amp; Rules Verified
+              </span>
+            )}
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
@@ -982,16 +1059,11 @@ export default function OnboardingPosConnectStepPage() {
                           ? "Square Bearer Access Token"
                           : "Clover Merchant API Token"}
                       </label>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setBearerTokenInput("USE_SERVER_ENV");
-                          setModalError(null);
-                        }}
-                        className="text-[11px] font-mono text-amber-400 hover:text-amber-300 underline cursor-pointer"
-                      >
-                        Use Server Production Token
-                      </button>
+                      {posAuth?.provider === activeModalProvider && (
+                        <span className="text-[11px] font-mono text-emerald-400">
+                          Active: {posAuth.maskedToken}
+                        </span>
+                      )}
                     </div>
                     <input
                       id="pos-bearer-token-input"
@@ -1000,18 +1072,20 @@ export default function OnboardingPosConnectStepPage() {
                       onChange={(e) => setBearerTokenInput(e.target.value)}
                       placeholder={
                         activeModalProvider === "square"
-                          ? "Paste EAAA... Bearer Access Token"
-                          : "Paste Clover API Bearer Token"
+                          ? "Paste merchant EAAA... Bearer Access Token"
+                          : "Paste merchant Clover API Bearer Token"
                       }
                       autoComplete="off"
                       className="w-full bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl px-3.5 py-2.5 text-base sm:text-xs text-white font-mono focus:outline-none"
                     />
                     <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
-                      Stored locally under{" "}
+                      Bound ephemerally on the server for{" "}
                       <code className="text-amber-300 font-mono">
-                        {getPosAuthStorageKey(resolvedSlug)}
+                        {resolvedSlug}
                       </code>{" "}
-                      and verified with a live catalog ping check.
+                      (never persisted in browser{" "}
+                      <code className="font-mono">localStorage</code>) and
+                      verified via a live catalog ping.
                     </p>
                   </div>
 
@@ -1100,32 +1174,21 @@ export default function OnboardingPosConnectStepPage() {
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                  <div className="flex items-center justify-end gap-2 pt-2">
                     <button
                       type="button"
-                      disabled={isVerifying}
-                      onClick={() => handleVerifyAndConnect("USE_SERVER_ENV")}
-                      className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-semibold transition cursor-pointer"
+                      onClick={handleCloseModal}
+                      className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition cursor-pointer"
                     >
-                      Verify via Server Handshake
+                      Cancel
                     </button>
-
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleCloseModal}
-                        className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleOauthRedirect}
-                        className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs transition cursor-pointer shadow-lg shadow-amber-500/20"
-                      >
-                        Launch OAuth Cloud Login →
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={handleOauthRedirect}
+                      className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs transition cursor-pointer shadow-lg shadow-amber-500/20"
+                    >
+                      Launch OAuth Cloud Login →
+                    </button>
                   </div>
                 </div>
               )}

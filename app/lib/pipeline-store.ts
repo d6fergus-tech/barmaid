@@ -978,7 +978,7 @@ export interface CatalogPingSnapshot {
 export interface PosAuthRecord {
   provider: PosProvider;
   merchantSlug: string;
-  accessToken: string;
+  maskedToken: string;
   authMethod: AuthModalTab;
   connectedAt: string;
   catalogSnapshot?: CatalogPingSnapshot;
@@ -986,6 +986,104 @@ export interface PosAuthRecord {
 
 export function getPosAuthStorageKey(merchantSlug: string): string {
   return `barmaid_pos_auth_${merchantSlug || "unassigned"}`;
+}
+
+/**
+ * Reads non-secret POS connection metadata for UI status pills.
+ * Actively strips and purges any legacy `accessToken` property if encountered in browser storage.
+ */
+export function readSanitizedPosAuthMetadata(
+  merchantSlug: string
+): PosAuthRecord | null {
+  if (typeof window === "undefined") return null;
+  if (!merchantSlug || merchantSlug === "unassigned") return null;
+
+  const key = getPosAuthStorageKey(merchantSlug);
+  try {
+    const raw = localStorage.getItem(key) || sessionStorage.getItem(key);
+    if (!raw) return null;
+
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return null;
+
+    const provider = parsed.provider;
+    if (provider !== "square" && provider !== "clover") return null;
+
+    const hadLegacyRawToken = "accessToken" in parsed;
+    const sanitized: PosAuthRecord = {
+      provider,
+      merchantSlug:
+        typeof parsed.merchantSlug === "string" && parsed.merchantSlug
+          ? parsed.merchantSlug
+          : merchantSlug,
+      maskedToken:
+        typeof parsed.maskedToken === "string" && parsed.maskedToken
+          ? parsed.maskedToken
+          : "••••••••••••",
+      authMethod: parsed.authMethod === "oauth" ? "oauth" : "token",
+      connectedAt:
+        typeof parsed.connectedAt === "string"
+          ? parsed.connectedAt
+          : new Date().toISOString(),
+      ...(parsed.catalogSnapshot && typeof parsed.catalogSnapshot === "object"
+        ? { catalogSnapshot: parsed.catalogSnapshot as CatalogPingSnapshot }
+        : {}),
+    };
+
+    if (hadLegacyRawToken) {
+      // Immediately overwrite legacy entry so raw bearer tokens never persist in browser storage
+      const cleanJson = JSON.stringify(sanitized);
+      localStorage.setItem(key, cleanJson);
+      sessionStorage.setItem(key, cleanJson);
+    }
+
+    return sanitized;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Writes strictly non-secret POS connection metadata (never a raw bearer token).
+ */
+export function writeSanitizedPosAuthMetadata(
+  merchantSlug: string,
+  record: PosAuthRecord
+): PosAuthRecord {
+  const sanitized: PosAuthRecord = {
+    provider: record.provider,
+    merchantSlug: record.merchantSlug || merchantSlug,
+    maskedToken: record.maskedToken || "••••••••••••",
+    authMethod: record.authMethod,
+    connectedAt: record.connectedAt,
+    ...(record.catalogSnapshot
+      ? { catalogSnapshot: record.catalogSnapshot }
+      : {}),
+  };
+
+  if (typeof window !== "undefined" && merchantSlug && merchantSlug !== "unassigned") {
+    const key = getPosAuthStorageKey(merchantSlug);
+    const cleanJson = JSON.stringify(sanitized);
+    try {
+      localStorage.setItem(key, cleanJson);
+      sessionStorage.setItem(key, cleanJson);
+    } catch {
+      // Ignore quota errors
+    }
+  }
+
+  return sanitized;
+}
+
+export function removePosAuthMetadata(merchantSlug: string): void {
+  if (typeof window === "undefined") return;
+  const key = getPosAuthStorageKey(merchantSlug);
+  try {
+    localStorage.removeItem(key);
+    sessionStorage.removeItem(key);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 // ============================================================================
@@ -1133,3 +1231,352 @@ export const sanitizePagesLabels = (pagesInput: GridTile[][]): GridTile[][] =>
       };
     })
   );
+
+// ============================================================================
+// 5. Truthful Pipeline Readiness & Studio Matrix Health Helpers
+// ============================================================================
+
+export type PipelineStepStatus = "complete" | "attention" | "pending";
+
+export interface PipelineReadinessSnapshot {
+  merchantSlug: string;
+  hasValidSlug: boolean;
+  drinksCount: number;
+  retailCount: number;
+  modifiersCount: number;
+  catalogItemCount: number;
+  enabledSizesCount: number;
+  studioAssignedTiles: number;
+  posConnected: boolean;
+  posProvider: PosProvider | null;
+  stepStatuses: Record<1 | 2 | 3 | 4 | 5, PipelineStepStatus>;
+}
+
+const VALID_MERCHANT_SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+export function isValidAssignedMerchantSlug(slug?: string | null): boolean {
+  if (!slug) return false;
+  const trimmed = slug.trim();
+  if (!trimmed || trimmed === "unassigned") return false;
+  return VALID_MERCHANT_SLUG_REGEX.test(trimmed);
+}
+
+export function countAssignedGridTiles(
+  pages?: PersistedGridTile[][] | null
+): number {
+  if (!Array.isArray(pages)) return 0;
+  return pages.reduce((acc, page) => {
+    if (!Array.isArray(page)) return acc;
+    return (
+      acc +
+      page.filter(
+        (tile) =>
+          Boolean(tile) &&
+          tile.color !== "blank" &&
+          Boolean(tile.label?.trim()) &&
+          tile.label !== "[Empty Slot]" &&
+          tile.label !== "[Open Slot]"
+      ).length
+    );
+  }, 0);
+}
+
+export function computePipelineReadiness(params: {
+  merchantSlug: string;
+  stageData?: IntakeStageData | null;
+  rulesConfig?: BusinessRulesConfig | null;
+  posAuth?: PosAuthRecord | null;
+  studioTilesOverride?: number;
+  syncCompleted?: boolean;
+}): PipelineReadinessSnapshot {
+  const normalizedSlug = (params.merchantSlug || "").trim() || "unassigned";
+  const hasValidSlug = isValidAssignedMerchantSlug(normalizedSlug);
+
+  const stage = params.stageData || null;
+  const rules = params.rulesConfig || null;
+
+  const stageMatchesSlug =
+    !stage ||
+    !hasValidSlug ||
+    !stage.storeProfile?.merchantSlug ||
+    stage.storeProfile.merchantSlug === "unassigned" ||
+    stage.storeProfile.merchantSlug === normalizedSlug ||
+    toSlug(stage.storeProfile.dbaName || stage.storeProfile.legalName || "") ===
+      normalizedSlug;
+
+  const drinksCount = stageMatchesSlug
+    ? stage?.stagedCounts?.drinksCount ??
+      (stage?.stagedItems?.filter((d) => d.included !== false).length ?? 0)
+    : 0;
+  const retailCount = stageMatchesSlug
+    ? stage?.stagedCounts?.retailCount ??
+      (stage?.retailItems?.filter((r) => r.included !== false).length ?? 0)
+    : 0;
+  const modifiersCount = stageMatchesSlug
+    ? stage?.stagedCounts?.modifiersCount ??
+      (stage?.modifiers?.filter((m) => m.included !== false).length ?? 0)
+    : 0;
+  const catalogItemCount = drinksCount + retailCount;
+
+  const rulesMatchesSlug =
+    Boolean(rules) &&
+    hasValidSlug &&
+    (!rules?.merchant_slug || rules.merchant_slug === normalizedSlug);
+
+  const enabledSizesCount = rulesMatchesSlug
+    ? rules?.sizeMatrix?.filter((s) => s.enabled).length ?? 0
+    : 0;
+
+  const studioAssignedTiles =
+    typeof params.studioTilesOverride === "number"
+      ? params.studioTilesOverride
+      : rulesMatchesSlug
+      ? countAssignedGridTiles(rules?.optimizedGridPages)
+      : 0;
+
+  const posConnected = Boolean(
+    hasValidSlug &&
+      params.posAuth &&
+      (!params.posAuth.merchantSlug ||
+        params.posAuth.merchantSlug === normalizedSlug)
+  );
+
+  const step1Complete = hasValidSlug && catalogItemCount > 0;
+  const step2Complete =
+    step1Complete && rulesMatchesSlug && enabledSizesCount > 0;
+  const step3Complete = hasValidSlug && posConnected;
+  const step4Complete =
+    step1Complete && (studioAssignedTiles > 0 || Boolean(rules?.isOptimized));
+  const step5Complete = Boolean(step1Complete && params.syncCompleted);
+
+  return {
+    merchantSlug: normalizedSlug,
+    hasValidSlug,
+    drinksCount,
+    retailCount,
+    modifiersCount,
+    catalogItemCount,
+    enabledSizesCount,
+    studioAssignedTiles,
+    posConnected,
+    posProvider: posConnected ? params.posAuth?.provider ?? null : null,
+    stepStatuses: {
+      1: step1Complete ? "complete" : "attention",
+      2: step2Complete ? "complete" : step1Complete ? "pending" : "attention",
+      3: step3Complete ? "complete" : "pending",
+      4: step4Complete ? "complete" : "pending",
+      5: step5Complete ? "complete" : "pending",
+    },
+  };
+}
+
+export function readPipelineReadinessFromStorage(
+  merchantSlug: string
+): PipelineReadinessSnapshot {
+  if (typeof window === "undefined") {
+    return computePipelineReadiness({ merchantSlug });
+  }
+
+  let parsedStage: IntakeStageData | null = null;
+  let parsedRules: BusinessRulesConfig | null = null;
+  const normalizedSlug = (merchantSlug || "").trim() || "unassigned";
+
+  try {
+    const rawStage =
+      localStorage.getItem(INTAKE_STAGE_STORAGE_KEY) ||
+      sessionStorage.getItem(INTAKE_STAGE_STORAGE_KEY);
+    if (rawStage) {
+      parsedStage = JSON.parse(rawStage) as IntakeStageData;
+    }
+  } catch {
+    parsedStage = null;
+  }
+
+  try {
+    const rawRules =
+      localStorage.getItem(RULES_CONFIG_STORAGE_KEY) ||
+      sessionStorage.getItem(RULES_CONFIG_STORAGE_KEY);
+    if (rawRules) {
+      parsedRules = JSON.parse(rawRules) as BusinessRulesConfig;
+    }
+  } catch {
+    parsedRules = null;
+  }
+
+  let studioSavedCount: number | undefined;
+  if (isValidAssignedMerchantSlug(normalizedSlug)) {
+    try {
+      const studioKey = `barmaid_studio_pages_${normalizedSlug}`;
+      const rawPages =
+        localStorage.getItem(studioKey) || sessionStorage.getItem(studioKey);
+      if (rawPages) {
+        const parsedPages = JSON.parse(rawPages) as PersistedGridTile[][];
+        studioSavedCount = countAssignedGridTiles(parsedPages);
+      }
+    } catch {
+      studioSavedCount = undefined;
+    }
+  }
+
+  const posAuth = isValidAssignedMerchantSlug(normalizedSlug)
+    ? readSanitizedPosAuthMetadata(normalizedSlug)
+    : null;
+
+  return computePipelineReadiness({
+    merchantSlug: normalizedSlug,
+    stageData: parsedStage,
+    rulesConfig: parsedRules,
+    posAuth,
+    studioTilesOverride: studioSavedCount,
+  });
+}
+
+export interface StudioMatrixAuditResult extends PersistedAuditMetrics {
+  isUngraded: boolean;
+  thumbReachLabel: string;
+  thumbReachPct: number;
+  page1AssignedCount: number;
+  totalAssignedCount: number;
+}
+
+export function computeStudioMatrixAudit(params: {
+  pages: PersistedGridTile[][];
+  stagedItemsCount: number;
+  archetype: "fast-cash" | "specialty" | "color-coded";
+  isOptimized: boolean;
+}): StudioMatrixAuditResult {
+  const { pages, stagedItemsCount, archetype, isOptimized } = params;
+  const allAssigned = (pages || [])
+    .flat()
+    .filter(
+      (tile) =>
+        Boolean(tile) &&
+        tile.color !== "blank" &&
+        Boolean(tile.label?.trim()) &&
+        tile.label !== "[Empty Slot]" &&
+        tile.label !== "[Open Slot]"
+    );
+
+  const totalAssignedCount = allAssigned.length;
+  const page1AssignedCount = Array.isArray(pages?.[0])
+    ? pages[0].filter(
+        (tile) =>
+          Boolean(tile) &&
+          tile.color !== "blank" &&
+          Boolean(tile.label?.trim()) &&
+          tile.label !== "[Empty Slot]" &&
+          tile.label !== "[Open Slot]"
+      ).length
+    : 0;
+
+  if (totalAssignedCount === 0) {
+    return {
+      healthScore: 0,
+      frictionLabel:
+        stagedItemsCount > 0 ? "Ungraded (Grid Cleared)" : "Ungraded",
+      averageBaristaTaps: 0,
+      targetMet: false,
+      isUngraded: true,
+      thumbReachLabel: "0% (Empty Matrix)",
+      thumbReachPct: 0,
+      page1AssignedCount: 0,
+      totalAssignedCount: 0,
+    };
+  }
+
+  const standaloneModifierTiles = allAssigned.filter((tile) =>
+    tile.label.trim().startsWith("+")
+  ).length;
+  const pageCount = Math.max(
+    1,
+    (pages || []).filter(
+      (page) =>
+        Array.isArray(page) &&
+        page.some(
+          (t) =>
+            t &&
+            t.color !== "blank" &&
+            t.label !== "[Empty Slot]" &&
+            t.label !== "[Open Slot]"
+        )
+    ).length
+  );
+
+  const page1Share = page1AssignedCount / totalAssignedCount;
+  const modifierClutterRatio = standaloneModifierTiles / totalAssignedCount;
+
+  // Base taps: Page 1 items take ~1.8-2.2 taps (item + size/confirm), overflow pages add page-navigation taps,
+  // and top-level standalone modifier buttons add hunting friction when unoptimized.
+  const archetypeTapBonus =
+    archetype === "fast-cash" ? -0.15 : archetype === "color-coded" ? -0.05 : 0;
+  const rawTaps = isOptimized
+    ? 1.9 +
+      (1 - page1Share) * 0.65 +
+      modifierClutterRatio * 0.4 +
+      archetypeTapBonus
+    : 2.8 +
+      (1 - page1Share) * 1.4 +
+      modifierClutterRatio * 1.1 +
+      Math.max(0, pageCount - 1) * 0.25 -
+      archetypeTapBonus;
+
+  const averageBaristaTaps = Number(
+    Math.max(1.6, Math.min(5.8, rawTaps)).toFixed(1)
+  );
+
+  // Thumb reach reflects share of active buttons placed in high-velocity Page 1 slots without modifier clutter
+  const rawThumbReach = Math.round(
+    (page1Share * 72 +
+      (1 - modifierClutterRatio) * 20 +
+      (isOptimized ? 8 : 0)) *
+      100
+  ) / 100;
+  const thumbReachPct = Math.max(
+    15,
+    Math.min(99, Math.round(rawThumbReach))
+  );
+
+  // Health score combines tap friction, Page 1 high-velocity coverage, catalog coverage, and optimization state
+  const coverageRatio =
+    stagedItemsCount > 0
+      ? Math.min(1, (totalAssignedCount - standaloneModifierTiles) / stagedItemsCount)
+      : 1;
+
+  const rawScore = Math.round(
+    100 -
+      Math.max(0, averageBaristaTaps - 1.7) * 14 -
+      modifierClutterRatio * 18 -
+      (1 - coverageRatio) * 15 +
+      (isOptimized ? 8 : 0)
+  );
+  const healthScore = Math.max(12, Math.min(99, rawScore));
+  const targetMet = healthScore >= 85 && averageBaristaTaps <= 2.5;
+
+  const frictionLabel =
+    healthScore >= 88
+      ? "High-Velocity Optimal"
+      : healthScore >= 75
+      ? "Low Friction"
+      : healthScore >= 58
+      ? "Moderate Friction"
+      : "High Tap Friction";
+
+  const thumbReachLabel =
+    thumbReachPct >= 85
+      ? `${thumbReachPct}% High Velocity`
+      : thumbReachPct >= 65
+      ? `${thumbReachPct}% Moderate Reach`
+      : `${thumbReachPct}% Multi-Page Split`;
+
+  return {
+    healthScore,
+    frictionLabel,
+    averageBaristaTaps,
+    targetMet,
+    isUngraded: false,
+    thumbReachLabel,
+    thumbReachPct,
+    page1AssignedCount,
+    totalAssignedCount,
+  };
+}

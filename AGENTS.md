@@ -15,7 +15,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 ## Project Identity & Architectural Contract
 - **Entity**: BarMaid is an independent B2B POS optimization utility operated under D6 Digital LLC.
 - **Scope Boundary**: BarMaid strictly handles POS catalog hygiene, modifier deduplication, menu OCR, vendor invoice parsing, and register button ergonomics directly for coffee shop registers (Square / Clover).
-- **Isolation from SipPass**: BarMaid NEVER handles consumer mobile ordering, digital wallets, or customer payment arbitration. Its primary output to SipPass is a clean, normalized, canonical catalog pushed to the shared Supabase database, strictly scoped by `merchant_slug`.
+- **Isolation from SipCash**: BarMaid NEVER handles consumer mobile ordering, digital wallets, or customer payment arbitration. Its primary output to SipCash is a clean, normalized, canonical catalog pushed to the shared SipCash Supabase database, strictly scoped by `merchant_slug`.
 
 ---
 
@@ -42,8 +42,8 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
   3. **Vendor Invoice Intake**: OCR ingestion of distributor delivery slips (Dillanos, Torani, Big Train) to isolate retail SKUs, flavor modifiers, and filter backroom disposables.
   4. **Guided Rule Verification**: Quick prompt confirming cup size defaults, espresso shot recipes, and upcharge thresholds.
   5. **POS OAuth Handshake**: Merchant connects Square/Clover; BarMaid pulls existing catalog snapshot.
-  6. **Ergonomic Layout Selection**: Merchant selects register interface (5×4 High-Velocity Drive-Thru Grid, Category Drawer, or Perimeter Rail).
-  7. **Automated Catalog Push**: BarMaid runs batch API upsert to POS cloud and exports canonical catalog to Supabase for SipPass.
+  6. **Ergonomic Layout Selection**: Merchant selects register layout archetype (`Balanced`, `Speed`, `Retail`, or `Drive-Thru` — surfaced in Studio templates as `Fast-Cash` for Speed/Drive-Thru, `Specialty` for Balanced beverage families, and `Color-Zoned` for Station/Retail blocks).
+  7. **Automated Catalog Push**: BarMaid runs batch API upsert to POS cloud and exports canonical catalog to Supabase for SipCash.
   8. **Field Deployment**: On-site iPad/register grid arrangement and test charge.
 
 ---
@@ -54,12 +54,23 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 ```text
 app/
 ├── api/
-│   ├── catalog/        # Square / Clover catalog read/write & batch upsert
-│   ├── ocr/            # @google/genai vision parser for boards, licenses & invoices
-│   └── oauth/          # Square / Clover merchant authorization callbacks
-├── onboard/            # 8-step merchant intake wizard
-├── studio/             # 5×4 Register Ergonomics Layout Studio
-└── page.tsx            # Intake sandbox & multi-source upload dropzones
+│   ├── catalog/          # Square / Clover catalog read & dual-mode /api/catalog/sync
+│   ├── ocr/              # @google/genai vision parser for licenses, boards & /api/ocr/invoice
+│   ├── oauth/            # Authenticated Square / Clover OAuth redirect & callback handlers
+│   ├── operator/session/ # HttpOnly signed operator session unlock/lock endpoint
+│   └── pos/connect/      # Ephemeral server-side POS token verification & vault binding
+├── components/           # Shared PipelineHeader stepper & OperatorAuthBadge
+├── dashboard/            # Master Command Center (layered client project folders; root '/' home)
+├── lib/                  # Shared pipeline-store, supabase-admin, operator-auth, pos-token-store & audit-log
+├── onboard/
+│   ├── intake/           # Step 1: Document Intake, Gated OCR & Past Sessions / History drawer
+│   ├── rules/            # Step 2: Business Rules, Cup Sizing Matrix & Square/Clover Simulator
+│   ├── connect/          # Step 3: Cloud POS Connection & Live Catalog Snapshot
+│   └── review/           # Step 5: Pre-Flight Checklist, Dual-Mode Selector & SipCash/Square Sync
+├── studio/               # Step 4 route alias forwarding /studio?... -> /?tab=studio&merchant=[slug]
+└── page.tsx              # Redirects bare '/' to /dashboard; renders Step 4 Ergonomics Studio when ?tab=studio or ?merchant= is set
+```
+
 ### BarMaid Onboarding & POS Optimization Engine — Milestone Summary (v0.60)
 
 * **Deployment Architecture**:
@@ -95,10 +106,10 @@ app/
 
 * **Multi-Client Session Archive & Master Purge**:
   - Implemented persistent multi-client session store (`barmaid_saved_sessions`).
-  - Added dedicated Past Sessions drawer supporting individual shop reloading, JSON file backup exports, and a full master "Purge All Sessions" control for resetting between field test runs.
+  - Added dedicated **Past Sessions / History** slide-over drawer on **Step 1: Document Intake** (`/onboard/intake`, also accessible from Step 2 Rules; distinct from `/dashboard`, which displays layered client project folder cards), supporting individual shop reloading, JSON file backup exports, and a full master "Purge All Sessions" control for resetting between field test runs.
 
 * **Step 2 & Step 3: Dynamic Grid & Auth Modals**:
-  - Removed all hardcoded mock fallback tiles (*Dillanos One Love*, *Bacon Gouda Ciabatta*, *12oz Drip*); the register simulator now dynamically binds strictly to active staged items or renders clean `[Open Slot]` spaces when unassigned.
+  - Removed all hardcoded mock fallback tiles (*Dillanos One Love*, *Bacon Gouda Ciabatta*, *12oz Drip*); the register simulator and Studio matrix now dynamically bind strictly to active staged items or render clean `[Empty Slot]` placeholders when unassigned.
   - Converted Square and Clover connections to interactive overlay modals supporting direct Bearer access token input and cloud OAuth handshakes.
   - Added persistent header return navigation from the Ergonomics Layout Studio back to Step 3.
 
@@ -112,22 +123,22 @@ app/
   - `Step 1: Document Intake` (`/onboard/intake?merchant=[slug]`)
   - `Step 2: Business Rules` (`/onboard/rules?merchant=[slug]`)
   - `Step 3: POS Connect` (`/onboard/connect?merchant=[slug]`)
-  - `Step 4: Ergonomics Studio` (`/studio` or `/?tab=studio&merchant=[slug]`)
+  - `Step 4: Ergonomics Studio` (`/?tab=studio&merchant=[slug]` canonical URL, with `/studio?merchant=[slug]` forwarding cleanly while preserving query params)
   - `Step 5: Review & Deploy` (`/onboard/review?merchant=[slug]`)
 - **Forward & Backward Routing:** Step 3 links cleanly forward to Step 4, and the primary action button at the bottom of the Studio routes forward to `Step 5: Review & Deploy` (`/onboard/review`).
 
 ### 2. Studio Toolbar & Optimizer Integration
-- **Surface In-Studio Optimization:** Integrated the Audit Health Score / Tap Friction badge, `⚡ Auto-Optimize Layout`, and `↺ Undo Optimization` snapshot controls directly into the Step 4 Studio header toolbar.
-- **Integrated Control Set:** Archetype templates (`Fast-Cash`, `Specialty`, `Color-Zoned`), Navigation Mode (`Flat Speed Grid` vs. `Category-First`), and Hardware Form Factor (`iPad Stand 5×4` vs. `Square Terminal Portrait`) operate cohesively on the same active canvas.
+- **Surface In-Studio Optimization:** Integrated the live Matrix Health Score / Tap Friction badge, `⚡ Auto-Optimize Layout`, and `↺ Undo Optimization` snapshot controls directly into the Step 4 Studio header toolbar.
+- **Integrated Control Set:** Layout archetypes (`Balanced`, `Speed`, `Retail`, and `Drive-Thru` — configured in Studio via `Fast-Cash` [Speed / Drive-Thru], `Specialty` [Balanced], and `Color-Zoned` [Station & Retail], alongside `Flat Speed Grid` vs. `Category-First` navigation and `iPad Stand 5×4` vs. `Square Terminal Portrait` hardware frames) operate cohesively on the same active canvas, rendering `[Empty Slot]` tiles for unassigned slots.
 
-### 3. Canonical SipPass Taxonomy & Dynamic Routing
-- **Strict 6-Family Taxonomy:** Replaced arbitrary OCR board titles and catch-all buckets with the strict SipPass canonical enum:
-  - `Espresso Classics`
-  - `Energy & Lotus`
-  - `Cold Bar & Blended`
-  - `Teas & Refreshers`
-  - `Bakery & Food`
-  - `Retail & Packaged`
+### 3. Canonical SipCash Taxonomy & Dynamic Routing
+- **Strict 6-Family Taxonomy:** Replaced arbitrary OCR board titles and catch-all buckets with the strict 6-family menu taxonomy mapped cleanly onto SipCash's canonical categories:
+  - `Espresso Classics` (SipCash: `Hot Espresso` / `Iced Coffee`)
+  - `Energy & Lotus` (SipCash: `Energy Drinks`)
+  - `Cold Bar & Blended` (SipCash: `Blended`)
+  - `Teas & Refreshers` (SipCash: `Teas`)
+  - `Bakery & Food` (SipCash: `Bakery`)
+  - `Retail & Packaged` (SipCash: `Bakery` / Retail items)
 - **Dynamic Tile-to-Folder Sync:** Linked Tile Inspector station color buttons directly to `categoryName` mutations, ensuring items immediately move between category folders upon reassignment.
 - **Top-Level Modifier Exclusion:** Filtered standalone modifier options out of top-level folder grids to preserve drink-first navigation.
 
@@ -150,7 +161,7 @@ app/
 - `v0.87-pre-modifier-sheet-price-sync`
 - `v0.88-modifier-sheet-price-sync-complete`
 - `v0.89-pre-single-flow-unification`
-- `v0.90-single-flow-unification-complete` (Current HEAD)
+- `v0.90-single-flow-unification-complete`
 
 ### 6. Next Up (Resume Target)
 - Conduct end-to-end verification of `Step 5: Review & Deploy` (`/onboard/review`).
@@ -184,4 +195,24 @@ app/
 ### 2. Preserving User-Entered Store Identity Across OCR (`app/onboard/intake/page.tsx`)
 - Updated license, menu-board, and vendor-invoice OCR handlers so that whenever the operator has already entered a non-empty **DBA / Trade Name** (or custom `merchant_slug`), OCR extraction appends menu items, modifiers, retail SKUs, and any still-blank profile fields without overwriting the user-entered shop name or `merchant_slug`.
 - Fixed hydration slug-lock detection so auto-derived slugs stay synchronized when editing DBA / Trade Name while custom slugs remain preserved.
+
+---
+
+## Session Update: December 2026 — P0 Security Hardening, P1 Deploy Guardrails & P2 Alignment
+
+### 1. P0 Security Hardening (`app/lib/operator-auth.ts`, `app/lib/pos-token-store.ts`, `app/lib/audit-log.ts`)
+- **Server-Side Operator Auth Enforcement:** All API endpoints (`/api/catalog/sync`, `/api/catalog`, `/api/catalog/seed`, `/api/ocr`, `/api/ocr/invoice`, `/api/ocr/inject`, `/api/pos/connect`, `/api/oauth`, `/api/clean-catalog`, `/api/deploy`, `/api/models`) enforce `requireOperatorAuth` against `BARMAID_OPERATOR_SECRET` via signed `HttpOnly` session cookies (`barmaid_operator_session`) or operator headers, rejecting unauthenticated callers with `401`/`403`.
+- **Ephemeral Server-Only POS Tokens:** Removed the `"Use Server Production Token"` (`USE_SERVER_ENV`) shortcut. Pasted Square/Clover bearer tokens are verified via `/api/pos/connect`, stored strictly server-side in a 2-hour TTL ephemeral vault + AES-256-GCM encrypted `HttpOnly` `/api`-scoped cookie, masked in the UI (`maskedToken`), and actively scrubbed from browser storage.
+- **Sync Payload Validation & Audit Trail:** `POST /api/catalog/sync` enforces strict lowercase `merchant_slug` validation (`400` on missing/`unassigned`), validates item/modifier bounds, integer `price_delta_cents`, and SipCash category enums prior to database writes, and records non-secret `[BARMAID_AUDIT]` entries.
+
+### 2. P1 Deploy Guardrails & Truthful Status Indicators (`app/onboard/review/page.tsx`, `app/components/PipelineHeader.tsx`, `app/page.tsx`)
+- **Step 5 Publish Gate & Square Confirmation:** Step 5 defaults safely to `"sipcash-only"` (Read-Only Square). Publishing is disabled unless `(a)` `merchant_slug` is valid and non-`"unassigned"`, `(b)` publishable catalog item count (`drinks + food + retail`) `> 0`, and `(c)` when `"square-and-sipcash"` is selected, Square POS is actively connected and the operator checks the explicit live-write confirmation box.
+- **Truthful Pre-Flight & Stepper Statuses:** Global stepper badges, Step 3 stage verification pills, and the Step 5 Pre-Flight Deployment Checklist reflect real state instead of showing green checkmarks when `merchant_slug` is `"unassigned"`, auth is locked, POS is unlinked, or `0` items are staged.
+- **Live Studio Status & Matrix Health:** Studio POS pills verify live `/api/pos/connect` state (`"POS Not Connected"` when unlinked), and Matrix Health / Thumb Reach derive directly from placed grid tiles (`0/100 | Ungraded | 0.0 Avg Taps` and `0% (Empty Matrix)` when `0` active buttons are placed).
+
+### 3. P2 Routing, Metadata & Step 1 OCR Gating (`app/studio/page.tsx`, `app/layout.tsx`, `app/onboard/intake/page.tsx`)
+- **Studio Route Resolution:** Added `app/studio/page.tsx` so `/studio` (and `/studio?merchant=[slug]`) forwards cleanly into the canonical Studio URL (`/?tab=studio&merchant=[slug]`) with all query parameters preserved instead of returning a `404`.
+- **BarMaid Page Metadata:** Replaced `"Create Next App"` defaults in `app/layout.tsx` and added route-segment layouts with BarMaid-specific titles and descriptions across Dashboard, Steps 1–5, and Studio.
+- **Gated Step 1 OCR Extraction:** Selecting or dropping files in Step 1 Intake stages them into their dropzone first; the **Run OCR Extraction** action remains disabled with clear guardrail feedback until at least one document is staged.
+
 

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { GoogleGenAI, type Model } from "@google/genai";
+import { requireOperatorAuth } from "@/app/lib/operator-auth";
 
 interface ModelSummary {
   name?: string;
@@ -7,7 +8,10 @@ interface ModelSummary {
   supportedActions?: string[];
 }
 
-export async function GET() {
+export async function GET(request: Request) {
+  const auth = requireOperatorAuth(request);
+  if (!auth.ok) return auth.response;
+
   try {
     const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
     // Fetch the live list of models available to this API key

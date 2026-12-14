@@ -1,61 +1,106 @@
 import { NextResponse } from "next/server";
 import { Client, Environment } from "square/legacy";
+import { requireOperatorAuth } from "@/app/lib/operator-auth";
+import { resolveEphemeralPosToken } from "@/app/lib/pos-token-store";
+import { toSlug } from "@/app/lib/pipeline-store";
+import {
+  getSupabaseAdmin,
+  isSupabaseAdminConfigured,
+  SIPCASH_TABLES,
+} from "@/app/lib/supabase-admin";
+
+export const dynamic = "force-dynamic";
+
+function getSquareSdkEnvironment(): Environment {
+  const envMode = (process.env.SQUARE_ENVIRONMENT || "").trim().toLowerCase();
+  return envMode === "sandbox" ? Environment.Sandbox : Environment.Production;
+}
 
 export async function GET(request: Request) {
+  const auth = requireOperatorAuth(request);
+  if (!auth.ok) return auth.response;
+
   try {
     const { searchParams } = new URL(request.url);
-    const requestedSlug =
+    const requestedSlug = toSlug(
       searchParams.get("merchant_slug") ||
-      process.env.NEXT_PUBLIC_DEFAULT_MERCHANT_SLUG ||
-      "highway-espresso";
+        process.env.NEXT_PUBLIC_DEFAULT_MERCHANT_SLUG ||
+        ""
+    );
 
-    const headerToken =
-      request.headers.get("x-square-access-token")?.trim() ||
-      request.headers
-        .get("authorization")
-        ?.replace(/^Bearer\s+/i, "")
-        .trim() ||
-      "";
-
-    const envToken = process.env.SQUARE_ACCESS_TOKEN?.trim() || "";
-    const primaryToken =
-      headerToken && headerToken !== "USE_SERVER_ENV" ? headerToken : envToken;
-
-    if (!primaryToken) {
+    if (!requestedSlug || requestedSlug === "unassigned") {
       return NextResponse.json(
         {
           success: false,
           error:
-            "Square Access Token is missing. Paste a valid Bearer token or configure SQUARE_ACCESS_TOKEN.",
+            "A valid merchant_slug is required to query a merchant POS catalog.",
         },
         { status: 400 }
       );
     }
 
-    let response;
-    try {
-      const client = new Client({
-        accessToken: primaryToken,
-        environment: Environment.Production,
-      });
-      response = await client.catalogApi.listCatalog(
-        undefined,
-        "CATEGORY,ITEM,MODIFIER_LIST"
+    const explicitHeaderToken =
+      request.headers.get("x-square-access-token")?.trim() || "";
+
+    if (explicitHeaderToken === "USE_SERVER_ENV") {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            "Server production token shortcuts are disabled. Connect a merchant-scoped POS token in Step 3.",
+        },
+        { status: 403 }
       );
-    } catch (primaryErr: unknown) {
-      if (envToken && primaryToken !== envToken) {
-        const fallbackClient = new Client({
-          accessToken: envToken,
-          environment: Environment.Production,
-        });
-        response = await fallbackClient.catalogApi.listCatalog(
-          undefined,
-          "CATEGORY,ITEM,MODIFIER_LIST"
-        );
-      } else {
-        throw primaryErr;
+    }
+
+    // 1. Check ephemeral server-side POS vault for this (operator, merchant_slug)
+    const ephemeral = resolveEphemeralPosToken({
+      request,
+      operatorId: auth.operator.operatorId,
+      merchantSlug: requestedSlug,
+      expectedProvider: "square",
+    });
+
+    // 2. Fallback to merchant's own stored token in Supabase (strictly scoped by slug === requestedSlug)
+    let dbMerchantToken = "";
+    if (!explicitHeaderToken && !ephemeral && isSupabaseAdminConfigured()) {
+      const supabaseAdmin = getSupabaseAdmin();
+      const { data: merchantRow } = await supabaseAdmin
+        .from(SIPCASH_TABLES.merchants)
+        .select("pos_provider, pos_access_token")
+        .eq("slug", requestedSlug)
+        .maybeSingle();
+
+      if (
+        merchantRow &&
+        merchantRow.pos_provider === "square" &&
+        typeof merchantRow.pos_access_token === "string"
+      ) {
+        dbMerchantToken = merchantRow.pos_access_token.trim();
       }
     }
+
+    const primaryToken =
+      explicitHeaderToken || ephemeral?.accessToken || dbMerchantToken || "";
+
+    if (!primaryToken) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `No Square POS token is bound to merchant '${requestedSlug}'. Connect Square in Step 3 first.`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const client = new Client({
+      accessToken: primaryToken,
+      environment: getSquareSdkEnvironment(),
+    });
+    const response = await client.catalogApi.listCatalog(
+      undefined,
+      "CATEGORY,ITEM,MODIFIER_LIST"
+    );
 
     const objects = response.result.objects || [];
 
@@ -128,15 +173,14 @@ export async function GET(request: Request) {
       modifierLists,
       items,
     });
-  } catch (err: unknown) {
-    const message =
-      err instanceof Error ? err.message : "Failed to fetch catalog from Square";
+  } catch {
     return NextResponse.json(
       {
         success: false,
-        error: message,
+        error:
+          "Failed to fetch catalog from Square. Verify the merchant POS token is valid.",
       },
-      { status: 500 }
+      { status: 502 }
     );
   }
 }

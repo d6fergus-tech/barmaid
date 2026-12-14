@@ -48,8 +48,9 @@ interface UploadedAsset {
   fileSize: number;
   mimeType: string;
   previewUrl: string;
-  status: "processing" | "ready" | "error";
+  status: "staged" | "processing" | "ready" | "error";
   errorMessage?: string;
+  rawFile?: File;
 }
 
 interface MenuOcrApiResponse {
@@ -1082,37 +1083,77 @@ export default function MultiSourceIntakeStagingPage() {
     );
   };
 
-  // Core processor for Dropzone 1: Business License
-  const processLicenseFiles = async (files: File[]) => {
+  // Stage files into a dropzone without firing premature OCR calls until operator runs extraction
+  const stageDropzoneFiles = (zone: DropzoneKey, files: File[]) => {
     if (files.length === 0) return;
 
-    const queuedAssets: Array<{ file: File; asset: UploadedAsset }> = files.map(
-      (file) => {
-        const assetId = `lic_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        let previewUrl = "";
-        try {
-          previewUrl = URL.createObjectURL(file);
-        } catch {
-          previewUrl = "";
-        }
-        return {
-          file,
-          asset: {
-            id: assetId,
-            zone: "license",
-            fileName: file.name,
-            fileSize: file.size,
-            mimeType: file.type || "image/jpeg",
-            previewUrl,
-            status: "processing",
-          },
-        };
+    const prefix =
+      zone === "license" ? "lic" : zone === "menu" ? "menu" : "inv";
+    const stagedBatch: UploadedAsset[] = files.map((file) => {
+      const assetId = `${prefix}_${Date.now()}_${Math.random()
+        .toString(36)
+        .slice(2, 7)}`;
+      let previewUrl = "";
+      try {
+        previewUrl = URL.createObjectURL(file);
+      } catch {
+        previewUrl = "";
       }
+      return {
+        id: assetId,
+        zone,
+        fileName: file.name,
+        fileSize: file.size,
+        mimeType:
+          file.type ||
+          (file.name.toLowerCase().endsWith(".pdf")
+            ? "application/pdf"
+            : "image/jpeg"),
+        previewUrl,
+        status: "staged",
+        rawFile: file,
+      };
+    });
+
+    if (zone === "license") {
+      setLicenseFiles((prev) => [...prev, ...stagedBatch]);
+    } else if (zone === "menu") {
+      setMenuFiles((prev) => [...prev, ...stagedBatch]);
+    } else {
+      setInvoiceFiles((prev) => [...prev, ...stagedBatch]);
+    }
+
+    const zoneLabel =
+      zone === "license"
+        ? "Business Identity"
+        : zone === "menu"
+        ? "Menu & Signage"
+        : "Vendor Invoices";
+    setStatusBanner(
+      `Staged ${files.length} ${
+        files.length === 1 ? "file" : "files"
+      } in ${zoneLabel}. Click "Run Gemini Vision OCR Extraction" below to parse.`
+    );
+  };
+
+  // Core processor for Dropzone 1: Business License
+  const processLicenseAssets = async (assetsToProcess: UploadedAsset[]) => {
+    const runnable = assetsToProcess.filter(
+      (a): a is UploadedAsset & { rawFile: File } => Boolean(a.rawFile)
+    );
+    if (runnable.length === 0) return;
+
+    const targetIds = new Set(runnable.map((a) => a.id));
+    setLicenseFiles((prev) =>
+      prev.map((a) =>
+        targetIds.has(a.id)
+          ? { ...a, status: "processing", errorMessage: undefined }
+          : a
+      )
     );
 
-    setLicenseFiles((prev) => [...prev, ...queuedAssets.map((q) => q.asset)]);
-
-    for (const { file, asset } of queuedAssets) {
+    for (const asset of runnable) {
+      const file = asset.rawFile;
       setStatusBanner(`Extracting Business Identity from "${file.name}"...`);
 
       try {
@@ -1250,42 +1291,29 @@ export default function MultiSourceIntakeStagingPage() {
             a.id === asset.id ? { ...a, status: "error", errorMessage: msg } : a
           )
         );
-        setStatusBanner(`License staged ("${file.name}"). OCR note: ${msg}`);
+        setStatusBanner(`License OCR failed ("${file.name}"): ${msg}`);
       }
     }
   };
 
   // Core processor for Dropzone 2: Menu & Signage
-  const processMenuFiles = async (files: File[]) => {
-    if (files.length === 0) return;
+  const processMenuAssets = async (assetsToProcess: UploadedAsset[]) => {
+    const runnable = assetsToProcess.filter(
+      (a): a is UploadedAsset & { rawFile: File } => Boolean(a.rawFile)
+    );
+    if (runnable.length === 0) return;
 
-    const queuedAssets: Array<{ file: File; asset: UploadedAsset }> = files.map(
-      (file) => {
-        const assetId = `menu_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        let previewUrl = "";
-        try {
-          previewUrl = URL.createObjectURL(file);
-        } catch {
-          previewUrl = "";
-        }
-        return {
-          file,
-          asset: {
-            id: assetId,
-            zone: "menu",
-            fileName: file.name,
-            fileSize: file.size,
-            mimeType: file.type || "image/jpeg",
-            previewUrl,
-            status: "processing",
-          },
-        };
-      }
+    const targetIds = new Set(runnable.map((a) => a.id));
+    setMenuFiles((prev) =>
+      prev.map((a) =>
+        targetIds.has(a.id)
+          ? { ...a, status: "processing", errorMessage: undefined }
+          : a
+      )
     );
 
-    setMenuFiles((prev) => [...prev, ...queuedAssets.map((q) => q.asset)]);
-
-    for (const { file, asset } of queuedAssets) {
+    for (const asset of runnable) {
+      const file = asset.rawFile;
       setStatusBanner(`Parsing menu board "${file.name}" via Gemini Vision...`);
 
       try {
@@ -1471,42 +1499,29 @@ export default function MultiSourceIntakeStagingPage() {
             a.id === asset.id ? { ...a, status: "error", errorMessage: msg } : a
           )
         );
-        setStatusBanner(`Menu file staged ("${file.name}"). OCR note: ${msg}`);
+        setStatusBanner(`Menu OCR failed ("${file.name}"): ${msg}`);
       }
     }
   };
 
   // Core processor for Dropzone 3: Vendor Invoices
-  const processInvoiceFiles = async (files: File[]) => {
-    if (files.length === 0) return;
+  const processInvoiceAssets = async (assetsToProcess: UploadedAsset[]) => {
+    const runnable = assetsToProcess.filter(
+      (a): a is UploadedAsset & { rawFile: File } => Boolean(a.rawFile)
+    );
+    if (runnable.length === 0) return;
 
-    const queuedAssets: Array<{ file: File; asset: UploadedAsset }> = files.map(
-      (file) => {
-        const assetId = `inv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        let previewUrl = "";
-        try {
-          previewUrl = URL.createObjectURL(file);
-        } catch {
-          previewUrl = "";
-        }
-        return {
-          file,
-          asset: {
-            id: assetId,
-            zone: "invoice",
-            fileName: file.name,
-            fileSize: file.size,
-            mimeType: file.type || "image/jpeg",
-            previewUrl,
-            status: "processing",
-          },
-        };
-      }
+    const targetIds = new Set(runnable.map((a) => a.id));
+    setInvoiceFiles((prev) =>
+      prev.map((a) =>
+        targetIds.has(a.id)
+          ? { ...a, status: "processing", errorMessage: undefined }
+          : a
+      )
     );
 
-    setInvoiceFiles((prev) => [...prev, ...queuedAssets.map((q) => q.asset)]);
-
-    for (const { file, asset } of queuedAssets) {
+    for (const asset of runnable) {
+      const file = asset.rawFile;
       setStatusBanner(`Classifying vendor invoice "${file.name}" via /api/ocr/invoice...`);
 
       try {
@@ -1664,16 +1679,85 @@ export default function MultiSourceIntakeStagingPage() {
             a.id === asset.id ? { ...a, status: "error", errorMessage: msg } : a
           )
         );
-        setStatusBanner(`Invoice file staged ("${file.name}"). OCR note: ${msg}`);
+        setStatusBanner(`Invoice OCR failed ("${file.name}"): ${msg}`);
       }
     }
   };
 
-  // Native input onChange handlers
+  // Gated OCR Extraction Action Handler across all staged dropzones
+  const isAnyAnalyzing =
+    isLicenseAnalyzing || isMenuAnalyzing || isInvoiceAnalyzing;
+
+  const totalStagedDropzoneFiles =
+    licenseFiles.length + menuFiles.length + invoiceFiles.length;
+
+  const pendingOrRetryableLicenseAssets = useMemo(
+    () =>
+      licenseFiles.filter(
+        (f) => Boolean(f.rawFile) && (f.status === "staged" || f.status === "error")
+      ),
+    [licenseFiles]
+  );
+  const pendingOrRetryableMenuAssets = useMemo(
+    () =>
+      menuFiles.filter(
+        (f) => Boolean(f.rawFile) && (f.status === "staged" || f.status === "error")
+      ),
+    [menuFiles]
+  );
+  const pendingOrRetryableInvoiceAssets = useMemo(
+    () =>
+      invoiceFiles.filter(
+        (f) => Boolean(f.rawFile) && (f.status === "staged" || f.status === "error")
+      ),
+    [invoiceFiles]
+  );
+
+  const pendingOcrCount =
+    pendingOrRetryableLicenseAssets.length +
+    pendingOrRetryableMenuAssets.length +
+    pendingOrRetryableInvoiceAssets.length;
+
+  const liveAttachedFilesCount =
+    licenseFiles.filter((f) => Boolean(f.rawFile)).length +
+    menuFiles.filter((f) => Boolean(f.rawFile)).length +
+    invoiceFiles.filter((f) => Boolean(f.rawFile)).length;
+
+  const canRunOcrExtraction =
+    !isAnyAnalyzing &&
+    totalStagedDropzoneFiles > 0 &&
+    liveAttachedFilesCount > 0;
+
+  const handleRunStagedOcrExtraction = async () => {
+    if (!canRunOcrExtraction) return;
+
+    const runPendingOnly = pendingOcrCount > 0;
+    const licQueue = runPendingOnly
+      ? pendingOrRetryableLicenseAssets
+      : licenseFiles.filter((f) => Boolean(f.rawFile));
+    const menuQueue = runPendingOnly
+      ? pendingOrRetryableMenuAssets
+      : menuFiles.filter((f) => Boolean(f.rawFile));
+    const invQueue = runPendingOnly
+      ? pendingOrRetryableInvoiceAssets
+      : invoiceFiles.filter((f) => Boolean(f.rawFile));
+
+    if (licQueue.length > 0) {
+      await processLicenseAssets(licQueue);
+    }
+    if (menuQueue.length > 0) {
+      await processMenuAssets(menuQueue);
+    }
+    if (invQueue.length > 0) {
+      await processInvoiceAssets(invQueue);
+    }
+  };
+
+  // Native input onChange handlers (stage files first; operator clicks gated Run OCR Extraction)
   const handleLicenseUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const selected = e.target.files ? Array.from(e.target.files) : [];
     if (selected.length > 0) {
-      void processLicenseFiles(selected);
+      stageDropzoneFiles("license", selected);
     }
     e.target.value = "";
   };
@@ -1681,7 +1765,7 @@ export default function MultiSourceIntakeStagingPage() {
   const handleMenuUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const selected = e.target.files ? Array.from(e.target.files) : [];
     if (selected.length > 0) {
-      void processMenuFiles(selected);
+      stageDropzoneFiles("menu", selected);
     }
     e.target.value = "";
   };
@@ -1689,7 +1773,7 @@ export default function MultiSourceIntakeStagingPage() {
   const handleInvoiceUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const selected = e.target.files ? Array.from(e.target.files) : [];
     if (selected.length > 0) {
-      void processInvoiceFiles(selected);
+      stageDropzoneFiles("invoice", selected);
     }
     e.target.value = "";
   };
@@ -1706,13 +1790,7 @@ export default function MultiSourceIntakeStagingPage() {
     const files = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
     if (files.length === 0) return;
 
-    if (zone === "license") {
-      void processLicenseFiles(files);
-    } else if (zone === "menu") {
-      void processMenuFiles(files);
-    } else if (zone === "invoice") {
-      void processInvoiceFiles(files);
-    }
+    stageDropzoneFiles(zone, files);
   };
 
   // Card click trigger
@@ -2034,12 +2112,24 @@ export default function MultiSourceIntakeStagingPage() {
                           {asset.status === "processing" && (
                             <span className="h-2.5 w-2.5 rounded-full border-2 border-amber-400 border-t-transparent animate-spin shrink-0"></span>
                           )}
-                          <span>
-                            {asset.status === "processing"
+                          <span
+                            className={
+                              asset.status === "staged"
+                                ? "text-amber-300"
+                                : asset.status === "error"
+                                ? "text-rose-300"
+                                : asset.status === "ready"
+                                ? "text-emerald-300"
+                                : "text-slate-300"
+                            }
+                          >
+                            {asset.status === "staged"
+                              ? "Staged — Ready for OCR"
+                              : asset.status === "processing"
                               ? "Extracting identity..."
                               : asset.status === "error"
-                              ? "Staged (Manual Review)"
-                              : "Identity Parsed"}
+                              ? "OCR Failed — Retry Ready"
+                              : "Identity Parsed ✓"}
                           </span>
                         </div>
                       </div>
@@ -2078,7 +2168,7 @@ export default function MultiSourceIntakeStagingPage() {
                   <span>Analyzing Permit...</span>
                 </>
               ) : (
-                <span>+ Upload Business License / Permit</span>
+                <span>+ Stage Business License / Permit</span>
               )}
             </label>
           </div>
@@ -2131,12 +2221,22 @@ export default function MultiSourceIntakeStagingPage() {
                           {asset.status === "processing" && (
                             <span className="h-2.5 w-2.5 rounded-full border-2 border-cyan-400 border-t-transparent animate-spin shrink-0"></span>
                           )}
-                          <span>
-                            {asset.status === "processing"
+                          <span
+                            className={
+                              asset.status === "staged"
+                                ? "text-amber-300"
+                                : asset.status === "error"
+                                ? "text-rose-300"
+                                : "text-cyan-300"
+                            }
+                          >
+                            {asset.status === "staged"
+                              ? "Staged — Ready for OCR"
+                              : asset.status === "processing"
                               ? "Scanning board..."
                               : asset.status === "error"
-                              ? "Staged (Manual Review)"
-                              : "Appended to Menu"}
+                              ? "OCR Failed — Retry Ready"
+                              : "Appended to Menu ✓"}
                           </span>
                         </div>
                       </div>
@@ -2175,7 +2275,7 @@ export default function MultiSourceIntakeStagingPage() {
                   <span>Analyzing Menu Board(s)...</span>
                 </>
               ) : (
-                <span>+ Upload Menu Board / Flyer Image(s)</span>
+                <span>+ Stage Menu Board / Flyer Image(s)</span>
               )}
             </label>
           </div>
@@ -2228,12 +2328,22 @@ export default function MultiSourceIntakeStagingPage() {
                           {asset.status === "processing" && (
                             <span className="h-2.5 w-2.5 rounded-full border-2 border-emerald-400 border-t-transparent animate-spin shrink-0"></span>
                           )}
-                          <span>
-                            {asset.status === "processing"
+                          <span
+                            className={
+                              asset.status === "staged"
+                                ? "text-amber-300"
+                                : asset.status === "error"
+                                ? "text-rose-300"
+                                : "text-emerald-300"
+                            }
+                          >
+                            {asset.status === "staged"
+                              ? "Staged — Ready for OCR"
+                              : asset.status === "processing"
                               ? "Classifying SKUs..."
                               : asset.status === "error"
-                              ? "Staged (Manual Review)"
-                              : "Classified & Staged"}
+                              ? "OCR Failed — Retry Ready"
+                              : "Classified & Staged ✓"}
                           </span>
                         </div>
                       </div>
@@ -2272,9 +2382,90 @@ export default function MultiSourceIntakeStagingPage() {
                   <span>Analyzing Invoice(s)...</span>
                 </>
               ) : (
-                <span>+ Upload Vendor Invoice / Packing Slip(s)</span>
+                <span>+ Stage Vendor Invoice / Packing Slip(s)</span>
               )}
             </label>
+          </div>
+        </section>
+
+        {/* Gated Gemini Vision OCR Extraction Action Panel (Step 1 Guardrail) */}
+        <section
+          aria-label="Gemini Vision OCR Extraction Action"
+          className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-lg space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-bold text-white">
+                  Gemini Vision OCR Extraction Engine
+                </h2>
+                <span
+                  className={`text-[11px] font-mono font-bold px-2.5 py-0.5 rounded-lg border ${
+                    isAnyAnalyzing
+                      ? "bg-amber-950/70 border-amber-600/60 text-amber-300"
+                      : canRunOcrExtraction
+                      ? "bg-emerald-950/70 border-emerald-700/60 text-emerald-300"
+                      : totalStagedDropzoneFiles > 0
+                      ? "bg-slate-950 border-slate-700 text-slate-300"
+                      : "bg-rose-950/60 border-rose-700/60 text-rose-300"
+                  }`}
+                >
+                  {isAnyAnalyzing
+                    ? "⟳ OCR Extraction Running..."
+                    : pendingOcrCount > 0
+                    ? `✓ ${pendingOcrCount} Staged ${
+                        pendingOcrCount === 1 ? "File" : "Files"
+                      } Ready`
+                    : canRunOcrExtraction
+                    ? `✓ ${liveAttachedFilesCount} ${
+                        liveAttachedFilesCount === 1 ? "File" : "Files"
+                      } Extracted`
+                    : totalStagedDropzoneFiles > 0
+                    ? `${totalStagedDropzoneFiles} Archived File Record(s)`
+                    : "✕ 0 Files Staged"}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">
+                {totalStagedDropzoneFiles === 0
+                  ? "OCR extraction is disabled until at least one business license, menu board photo, or vendor invoice is staged in a dropzone above."
+                  : liveAttachedFilesCount === 0
+                  ? "Archived file records are loaded from a saved session. Stage a new image or PDF in any dropzone above to run a new OCR extraction pass."
+                  : pendingOcrCount > 0
+                  ? `Ready to extract structured catalog items, modifier groups, and store identity across ${pendingOcrCount} staged document${
+                      pendingOcrCount === 1 ? "" : "s"
+                    }.`
+                  : "All staged files in this session have been processed. Add more files above or re-run extraction if needed."}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              disabled={!canRunOcrExtraction}
+              onClick={() => void handleRunStagedOcrExtraction()}
+              className={`px-6 py-3 rounded-xl font-extrabold text-xs sm:text-sm transition flex items-center space-x-2 shrink-0 ${
+                !canRunOcrExtraction
+                  ? "bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed shadow-none"
+                  : pendingOcrCount > 0
+                  ? "bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-lg shadow-amber-500/20 cursor-pointer"
+                  : "bg-slate-800 hover:bg-slate-700 border border-emerald-600/50 text-emerald-300 cursor-pointer"
+              }`}
+            >
+              {isAnyAnalyzing ? (
+                <>
+                  <span className="h-3.5 w-3.5 rounded-full border-2 border-amber-400 border-t-transparent animate-spin" />
+                  <span>Running Gemini Vision OCR...</span>
+                </>
+              ) : !canRunOcrExtraction ? (
+                <span>⚡ Run OCR Extraction (Stage File Above First)</span>
+              ) : pendingOcrCount > 0 ? (
+                <span>
+                  ⚡ Run OCR Extraction ({pendingOcrCount} Staged{" "}
+                  {pendingOcrCount === 1 ? "File" : "Files"}) →
+                </span>
+              ) : (
+                <span>↻ Re-Run OCR ({liveAttachedFilesCount})</span>
+              )}
+            </button>
           </div>
         </section>
 

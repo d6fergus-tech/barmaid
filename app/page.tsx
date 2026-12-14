@@ -13,7 +13,12 @@ import {
   clearActiveStageAndRulesFromStorage,
   deriveModifierPricingFromStage,
   resolveModifierOptionUpcharge,
-  getPosAuthStorageKey,
+  readSanitizedPosAuthMetadata,
+  removePosAuthMetadata,
+  isValidAssignedMerchantSlug,
+  countAssignedGridTiles,
+  computePipelineReadiness,
+  computeStudioMatrixAudit,
   getCanonicalCategoryColor,
   normalizeToCanonicalSipPassCategory,
   stripSizePrefix,
@@ -36,9 +41,9 @@ import PipelineHeader from "@/app/components/PipelineHeader";
 const PRE_OPTIMIZE_SNAPSHOT_STORAGE_KEY = "barmaid_pre_optimize_snapshot";
 
 const BASELINE_AUDIT_METRICS: PersistedAuditMetrics = {
-  healthScore: 74,
-  frictionLabel: "Moderate Friction",
-  averageBaristaTaps: 4.2,
+  healthScore: 0,
+  frictionLabel: "Ungraded",
+  averageBaristaTaps: 0,
   targetMet: false,
 };
 
@@ -123,33 +128,25 @@ const fromTemplateStorageCode = (
 
 const getTemplateAuditMetrics = (
   arch: ArchetypeId,
-  optimized: boolean
+  optimized: boolean,
+  currentPages?: GridTile[][],
+  stagedItemsCount = 0
 ): PersistedAuditMetrics => {
-  if (!optimized) {
-    return { ...BASELINE_AUDIT_METRICS };
-  }
-  if (arch === "specialty") {
+  if (currentPages) {
+    const computed = computeStudioMatrixAudit({
+      pages: currentPages,
+      stagedItemsCount,
+      archetype: arch,
+      isOptimized: optimized,
+    });
     return {
-      healthScore: 91,
-      frictionLabel: "Low Friction",
-      averageBaristaTaps: 2.1,
-      targetMet: true,
+      healthScore: computed.healthScore,
+      frictionLabel: computed.frictionLabel,
+      averageBaristaTaps: computed.averageBaristaTaps,
+      targetMet: computed.targetMet,
     };
   }
-  if (arch === "color-coded") {
-    return {
-      healthScore: 93,
-      frictionLabel: "Low Friction",
-      averageBaristaTaps: 2.0,
-      targetMet: true,
-    };
-  }
-  return {
-    healthScore: 94,
-    frictionLabel: "Low Friction",
-    averageBaristaTaps: 1.9,
-    targetMet: true,
-  };
+  return { ...BASELINE_AUDIT_METRICS };
 };
 
 type CategoryFolderGroup = {
@@ -489,9 +486,12 @@ export default function BarMaidDashboard() {
   const [isOptimized, setIsOptimized] = useState<boolean>(false);
   const [preOptimizeSnapshot, setPreOptimizeSnapshot] =
     useState<PersistedPreOptimizeSnapshot | null>(null);
-  const [auditMetrics, setAuditMetrics] = useState<PersistedAuditMetrics>(
+  const [, setAuditMetrics] = useState<PersistedAuditMetrics>(
     BASELINE_AUDIT_METRICS
   );
+  const [livePosVerified, setLivePosVerified] = useState<boolean>(false);
+  const [posVerificationLocked, setPosVerificationLocked] =
+    useState<boolean>(false);
 
   // Studio Navigation Style & Hardware Form-Factor State
   const [navigationMode, setNavigationMode] =
@@ -688,7 +688,6 @@ export default function BarMaidDashboard() {
 
     let resolvedSlug = "unassigned";
     let resolvedDisplayName = "Unassigned Merchant";
-    let customAccessToken = "";
 
     try {
       const searchParams =
@@ -755,15 +754,11 @@ export default function BarMaidDashboard() {
         setHardwareFormFactor(parsedRules.hardwareFormFactor);
       }
 
-      // Check saved POS auth token for this merchant_slug
+      // Check non-secret POS connection metadata for this merchant_slug
       if (resolvedSlug && resolvedSlug !== "unassigned") {
-        const authKey = getPosAuthStorageKey(resolvedSlug);
-        const rawAuth =
-          localStorage.getItem(authKey) || sessionStorage.getItem(authKey);
-        if (rawAuth) {
-          const parsedAuth = JSON.parse(rawAuth) as PosAuthRecord;
-          setPosAuth(parsedAuth);
-          customAccessToken = parsedAuth.accessToken;
+        const sanitizedAuth = readSanitizedPosAuthMetadata(resolvedSlug);
+        if (sanitizedAuth) {
+          setPosAuth(sanitizedAuth);
         }
       }
 
@@ -860,8 +855,6 @@ export default function BarMaidDashboard() {
         setSelectedArchetype(hydratedArchetype);
 
         if (parsedRules?.isOptimized) {
-          setIsOptimized(true);
-          setAuditMetrics(getTemplateAuditMetrics(hydratedArchetype, true));
           const hydratedOptPages =
             Array.isArray(parsedRules.optimizedGridPages) &&
             parsedRules.optimizedGridPages.length > 0
@@ -871,6 +864,16 @@ export default function BarMaidDashboard() {
                   hydratedModifiers,
                   hydratedArchetype
                 );
+          const hasPlacedOptTiles = countAssignedGridTiles(hydratedOptPages) > 0;
+          setIsOptimized(hasPlacedOptTiles);
+          setAuditMetrics(
+            getTemplateAuditMetrics(
+              hydratedArchetype,
+              hasPlacedOptTiles,
+              hydratedOptPages,
+              combinedStagedItems.length
+            )
+          );
           setPages(hydratedOptPages);
         } else {
           setIsOptimized(false);
@@ -898,17 +901,16 @@ export default function BarMaidDashboard() {
       // Ignore storage parse errors
     }
 
-    // Fetch live catalog from Square scoped to merchantSlug
+    // Fetch live catalog from Square scoped to merchantSlug (via server-side operator session & ephemeral vault)
     async function fetchCatalog() {
+      if (!resolvedSlug || resolvedSlug === "unassigned") {
+        setLoading(false);
+        return;
+      }
       try {
         setLoading(true);
-        const headers: Record<string, string> = {};
-        if (customAccessToken) {
-          headers["x-square-access-token"] = customAccessToken;
-        }
         const res = await fetch(
-          `/api/catalog?merchant_slug=${encodeURIComponent(resolvedSlug)}`,
-          { headers }
+          `/api/catalog?merchant_slug=${encodeURIComponent(resolvedSlug)}`
         );
         const data = await res.json();
         if (data.success) {
@@ -932,6 +934,83 @@ export default function BarMaidDashboard() {
 
     fetchCatalog();
   }, []);
+
+  // Verify live server POS connection status whenever merchantSlug or operator session changes
+  useEffect(() => {
+    if (!isValidAssignedMerchantSlug(merchantSlug)) {
+      setPosAuth(null);
+      setLivePosVerified(false);
+      setPosVerificationLocked(false);
+      return;
+    }
+
+    let cancelled = false;
+    const verifyPosConnection = () => {
+      fetch(
+        `/api/pos/connect?merchant_slug=${encodeURIComponent(merchantSlug)}`,
+        { cache: "no-store" }
+      )
+        .then(async (res) => {
+          if (cancelled) return;
+          if (res.status === 401 || res.status === 403) {
+            setLivePosVerified(false);
+            setPosVerificationLocked(true);
+            return;
+          }
+          setPosVerificationLocked(false);
+          if (!res.ok) {
+            setLivePosVerified(false);
+            return;
+          }
+          const data = (await res.json().catch(() => null)) as {
+            connected?: boolean;
+            provider?: "square" | "clover";
+            maskedToken?: string;
+          } | null;
+
+          if (
+            data?.connected &&
+            (data.provider === "square" || data.provider === "clover")
+          ) {
+            const cached = readSanitizedPosAuthMetadata(merchantSlug);
+            setPosAuth(
+              cached && cached.provider === data.provider
+                ? cached
+                : {
+                    provider: data.provider,
+                    merchantSlug,
+                    maskedToken: data.maskedToken || "••••••••••••",
+                    authMethod: "token",
+                    connectedAt: new Date().toISOString(),
+                  }
+            );
+            setLivePosVerified(true);
+          } else {
+            removePosAuthMetadata(merchantSlug);
+            setPosAuth(null);
+            setLivePosVerified(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setLivePosVerified(false);
+          }
+        });
+    };
+
+    verifyPosConnection();
+    window.addEventListener(
+      "barmaid-operator-auth-changed",
+      verifyPosConnection
+    );
+    return () => {
+      cancelled = true;
+      window.removeEventListener(
+        "barmaid-operator-auth-changed",
+        verifyPosConnection
+      );
+    };
+  }, [merchantSlug]);
 
   // Safe accessor for current page tiles
   const currentTiles = pages[activePageIndex] || pages[0] || createEmptyPage(0);
@@ -1684,6 +1763,18 @@ export default function BarMaidDashboard() {
 
   // Auto-Optimize Catalog & Layout with Full Undo Snapshot (Template-Aware)
   const handleAutoOptimizeCatalog = () => {
+    const currentAssignedCount = pages
+      .flat()
+      .filter(
+        (t) =>
+          t.color !== "blank" &&
+          t.label !== "[Empty Slot]" &&
+          t.label !== "[Open Slot]"
+      ).length;
+    if (stagedItems.length === 0 && currentAssignedCount === 0) {
+      return;
+    }
+
     const baselinePagesSnapshot: GridTile[][] = pages.map((page) =>
       page.map((tile) => ({ ...tile }))
     );
@@ -1691,7 +1782,12 @@ export default function BarMaidDashboard() {
     const templateCode = toTemplateStorageCode(selectedArchetype);
     const snapshotPayload: PersistedPreOptimizeSnapshot = {
       pages: baselinePagesSnapshot,
-      metrics: getTemplateAuditMetrics(selectedArchetype, false),
+      metrics: getTemplateAuditMetrics(
+        selectedArchetype,
+        false,
+        baselinePagesSnapshot,
+        stagedItems.length
+      ),
       activeLayoutTemplate: templateCode,
       capturedAt: new Date().toISOString(),
     };
@@ -1702,7 +1798,12 @@ export default function BarMaidDashboard() {
       selectedArchetype,
       pages
     );
-    const nextMetrics = getTemplateAuditMetrics(selectedArchetype, true);
+    const nextMetrics = getTemplateAuditMetrics(
+      selectedArchetype,
+      true,
+      optimizedPages,
+      stagedItems.length
+    );
 
     setPreOptimizeSnapshot(snapshotPayload);
     setIsOptimized(true);
@@ -1856,10 +1957,102 @@ export default function BarMaidDashboard() {
 
   const totalAssignedTiles = pages
     .flat()
-    .filter((t) => t.color !== "blank").length;
+    .filter(
+      (t) =>
+        t.color !== "blank" &&
+        t.label !== "[Empty Slot]" &&
+        t.label !== "[Open Slot]"
+    ).length;
 
-  const connectedBadgeLabel =
-    posAuth?.provider === "clover" ? "Clover Connected" : "Square Connected";
+  const liveMatrixAudit = useMemo(
+    () =>
+      computeStudioMatrixAudit({
+        pages,
+        stagedItemsCount: stagedItems.length,
+        archetype: selectedArchetype,
+        isOptimized,
+      }),
+    [pages, stagedItems.length, selectedArchetype, isOptimized]
+  );
+
+  const canRunAutoOptimize = stagedItems.length > 0 || totalAssignedTiles > 0;
+  const verifiedPosAuth = livePosVerified && posAuth ? posAuth : null;
+  const connectedBadgeLabel = verifiedPosAuth
+    ? verifiedPosAuth.provider === "clover"
+      ? `Clover Connected (${verifiedPosAuth.maskedToken})`
+      : `Square Connected (${verifiedPosAuth.maskedToken})`
+    : posVerificationLocked && posAuth
+    ? "POS Pending Auth Unlock"
+    : "POS Not Connected";
+
+  const studioStepStatuses = useMemo(() => {
+    const hasSlug = isValidAssignedMerchantSlug(merchantSlug);
+    const hasCatalog = stagedItems.length > 0;
+    const enabledSizes =
+      activeRulesConfig?.sizeMatrix?.filter((s) => s.enabled).length ?? 0;
+    return computePipelineReadiness({
+      merchantSlug,
+      stageData: hasSlug
+        ? {
+            storeProfile: {
+              legalName: "",
+              dbaName: merchantDisplayName,
+              merchantSlug,
+              streetAddress: "",
+              city: "",
+              state: "",
+              zipCode: "",
+            },
+            stagedCounts: {
+              drinksCount: stagedItems.filter(
+                (i) => i.classification !== "retail_item"
+              ).length,
+              retailCount: stagedItems.filter(
+                (i) => i.classification === "retail_item"
+              ).length,
+              modifiersCount: stagedModifiers.length,
+              suppliesCount: 0,
+            },
+            stagedItems: [],
+            uploadedFileNames: { license: [], menus: [], invoices: [] },
+          }
+        : null,
+      rulesConfig:
+        hasSlug && (activeRulesConfig || hasCatalog)
+          ? activeRulesConfig || {
+              merchant_slug: merchantSlug,
+              sizeMatrix:
+                enabledSizes > 0
+                  ? activeRulesConfig!.sizeMatrix
+                  : [
+                      {
+                        size: "16oz",
+                        enabled: true,
+                        defaultShots: 2,
+                        defaultSyrupPumps: 4,
+                      },
+                    ],
+              modifierPricing: {
+                altMilkUpchargeDollars: 0.75,
+                extraShotDollars: 0.75,
+                syrupSauceAddOnDollars: 0.5,
+              },
+              preferredPosPreview: "square",
+              savedAt: "",
+            }
+          : null,
+      posAuth: verifiedPosAuth,
+      studioTilesOverride: totalAssignedTiles,
+    }).stepStatuses;
+  }, [
+    activeRulesConfig,
+    merchantDisplayName,
+    merchantSlug,
+    stagedItems,
+    stagedModifiers.length,
+    totalAssignedTiles,
+    verifiedPosAuth,
+  ]);
 
   const handleFastSwitchClient = (val: string) => {
     if (val === "__new__") {
@@ -1867,6 +2060,10 @@ export default function BarMaidDashboard() {
       setMerchantSlug("unassigned");
       setMerchantDisplayName("Unassigned Merchant");
       setPosAuth(null);
+      setLivePosVerified(false);
+      setPosVerificationLocked(false);
+      setIsOptimized(false);
+      setPreOptimizeSnapshot(null);
       setStagedItems([]);
       setStagedModifiers([]);
       setPages([createEmptyPage(0)]);
@@ -1894,6 +2091,8 @@ export default function BarMaidDashboard() {
       setMerchantSlug(nextSlug);
       setMerchantDisplayName(nextDisplay);
       setActiveRulesConfig(found.rulesConfig || null);
+      setLivePosVerified(false);
+      setPosAuth(readSanitizedPosAuthMetadata(nextSlug));
 
       const hydratedDrinksAndFood: StagedItem[] = (
         restored.stagedItems || []
@@ -1988,6 +2187,7 @@ export default function BarMaidDashboard() {
         savedSessions={savedSessions}
         onSwitchClient={handleFastSwitchClient}
         subtitle="Step 4: 5×4 Register Ergonomics Layout Studio"
+        stepStatuses={studioStepStatuses}
         rightSlot={
           <div className="flex items-center gap-2">
             <span className="hidden md:inline-flex items-center px-2.5 py-1 rounded-full bg-slate-900 border border-slate-800 text-[11px] font-mono text-slate-400">
@@ -1998,10 +2198,23 @@ export default function BarMaidDashboard() {
               </strong>
               Mods
             </span>
-            <div className="bg-emerald-950/80 border border-emerald-800/60 text-emerald-300 rounded-full px-3 py-1 text-xs font-medium flex items-center space-x-1.5">
-              <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
-              <span>{connectedBadgeLabel}</span>
-            </div>
+            {verifiedPosAuth ? (
+              <div className="bg-emerald-950/80 border border-emerald-800/60 text-emerald-300 rounded-full px-3 py-1 text-xs font-medium flex items-center space-x-1.5">
+                <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+                <span>{connectedBadgeLabel}</span>
+              </div>
+            ) : (
+              <div className="bg-slate-900 border border-slate-800 text-slate-400 rounded-full px-3 py-1 text-xs font-mono flex items-center space-x-1.5">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    posVerificationLocked && posAuth
+                      ? "bg-amber-400"
+                      : "bg-slate-600"
+                  }`}
+                />
+                <span>{connectedBadgeLabel}</span>
+              </div>
+            )}
           </div>
         }
       />
@@ -2032,35 +2245,61 @@ export default function BarMaidDashboard() {
               {/* Compact Live Audit Health Score Pill */}
               <div
                 className={`px-3 py-1.5 rounded-lg border text-xs font-mono flex items-center gap-2 ${
-                  isOptimized
+                  liveMatrixAudit.isUngraded
+                    ? "bg-slate-900 border-slate-800 text-slate-400"
+                    : liveMatrixAudit.targetMet || isOptimized
                     ? "bg-emerald-950/80 border-emerald-500/50 text-emerald-300"
                     : "bg-slate-900 border-slate-800 text-slate-300"
                 }`}
               >
                 <span
                   className={`h-2 w-2 rounded-full ${
-                    isOptimized ? "bg-emerald-400 animate-pulse" : "bg-amber-400"
+                    liveMatrixAudit.isUngraded
+                      ? "bg-slate-600"
+                      : liveMatrixAudit.targetMet || isOptimized
+                      ? "bg-emerald-400 animate-pulse"
+                      : "bg-amber-400"
                   }`}
                 />
                 <span>
                   Health Score:{" "}
-                  <strong className="text-white">
-                    {auditMetrics.healthScore}/100
+                  <strong
+                    className={
+                      liveMatrixAudit.isUngraded
+                        ? "text-slate-400"
+                        : "text-white"
+                    }
+                  >
+                    {liveMatrixAudit.isUngraded
+                      ? "0/100"
+                      : `${liveMatrixAudit.healthScore}/100`}
                   </strong>
                 </span>
                 <span className="text-slate-600">|</span>
                 <span
                   className={
-                    isOptimized
+                    liveMatrixAudit.isUngraded
+                      ? "text-slate-400 font-semibold"
+                      : liveMatrixAudit.targetMet || isOptimized
                       ? "text-emerald-300 font-bold"
-                      : "text-rose-400 font-semibold"
+                      : "text-amber-300 font-semibold"
                   }
                 >
-                  {auditMetrics.frictionLabel}
+                  {liveMatrixAudit.frictionLabel}
                 </span>
                 <span className="text-slate-600">|</span>
-                <span className="text-amber-300 font-bold">
-                  {auditMetrics.averageBaristaTaps.toFixed(1)} Avg Taps
+                <span
+                  className={
+                    liveMatrixAudit.isUngraded
+                      ? "text-slate-500"
+                      : "text-amber-300 font-bold"
+                  }
+                >
+                  {liveMatrixAudit.isUngraded
+                    ? "0.0 Avg Taps"
+                    : `${liveMatrixAudit.averageBaristaTaps.toFixed(
+                        1
+                      )} Avg Taps`}
                 </span>
               </div>
 
@@ -2094,8 +2333,18 @@ export default function BarMaidDashboard() {
                 {!isOptimized ? (
                   <button
                     type="button"
+                    disabled={!canRunAutoOptimize}
+                    title={
+                      canRunAutoOptimize
+                        ? "Auto-arrange staged catalog items into high-velocity register slots"
+                        : "Stage or assign catalog items before running layout optimization"
+                    }
                     onClick={handleAutoOptimizeCatalog}
-                    className="px-3.5 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs rounded-lg shadow-md shadow-amber-500/20 transition flex items-center gap-1.5 cursor-pointer"
+                    className={`px-3.5 py-1.5 font-extrabold text-xs rounded-lg transition flex items-center gap-1.5 ${
+                      canRunAutoOptimize
+                        ? "bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-md shadow-amber-500/20 cursor-pointer"
+                        : "bg-slate-900 border border-slate-800 text-slate-600 cursor-not-allowed"
+                    }`}
                   >
                     <span>⚡ Auto-Optimize Layout</span>
                   </button>
@@ -2298,7 +2547,15 @@ export default function BarMaidDashboard() {
                             ? `FOLDER: ${activeCategoryFolder.toUpperCase()}`
                             : "CATEGORY-FIRST (SIPPASS FOLDERS)"}
                         </span>
-                        <span className="text-emerald-400">● ONLINE</span>
+                        {verifiedPosAuth ? (
+                          <span className="text-emerald-400">
+                            ● {verifiedPosAuth.provider.toUpperCase()} CONNECTED
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">
+                            ○ OFFLINE PREVIEW (NO POS)
+                          </span>
+                        )}
                       </div>
 
                       {navigationMode === "flat-speed" ? (
@@ -2448,7 +2705,13 @@ export default function BarMaidDashboard() {
                           <span className="text-amber-400 font-semibold truncate max-w-[160px]">
                             {merchantDisplayName}
                           </span>
-                          <span className="text-emerald-400">Wi-Fi • 100%</span>
+                          {verifiedPosAuth ? (
+                            <span className="text-emerald-400">
+                              ● {verifiedPosAuth.provider.toUpperCase()} LIVE
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">○ PREVIEW</span>
+                          )}
                         </div>
 
                         {/* Current Sale Charge Banner */}
@@ -2642,25 +2905,53 @@ export default function BarMaidDashboard() {
                     <span className="text-[10px] uppercase font-mono text-slate-400">
                       Thumb Reach
                     </span>
-                    <p className="text-sm font-bold text-emerald-400">
-                      96% High Velocity
+                    <p
+                      className={`text-sm font-bold ${
+                        liveMatrixAudit.isUngraded
+                          ? "text-slate-500"
+                          : liveMatrixAudit.thumbReachPct >= 85
+                          ? "text-emerald-400"
+                          : "text-amber-400"
+                      }`}
+                    >
+                      {liveMatrixAudit.thumbReachLabel}
                     </p>
                   </div>
                   <div className="bg-slate-950/40 p-2.5 rounded-lg border border-slate-800/60">
                     <span className="text-[10px] uppercase font-mono text-slate-400">
                       Current Page Slots
                     </span>
-                    <p className="text-sm font-bold text-amber-400">
-                      {currentTiles.filter((t) => t.color !== "blank").length} /
-                      20
+                    <p
+                      className={`text-sm font-bold ${
+                        totalAssignedTiles === 0
+                          ? "text-slate-500"
+                          : "text-amber-400"
+                      }`}
+                    >
+                      {
+                        currentTiles.filter(
+                          (t) =>
+                            t.color !== "blank" &&
+                            t.label !== "[Empty Slot]" &&
+                            t.label !== "[Open Slot]"
+                        ).length
+                      }{" "}
+                      / 20
                     </p>
                   </div>
                   <div className="bg-slate-950/40 p-2.5 rounded-lg border border-slate-800/60">
                     <span className="text-[10px] uppercase font-mono text-slate-400">
                       Total Placed
                     </span>
-                    <p className="text-sm font-bold text-white">
-                      {totalAssignedTiles} Active Buttons
+                    <p
+                      className={`text-sm font-bold ${
+                        totalAssignedTiles === 0
+                          ? "text-slate-500"
+                          : "text-white"
+                      }`}
+                    >
+                      {totalAssignedTiles} Active{" "}
+                      {totalAssignedTiles === 1 ? "Button" : "Buttons"}
                     </p>
                   </div>
                 </div>

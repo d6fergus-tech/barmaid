@@ -1,4 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
+import { requireOperatorAuth } from "@/app/lib/operator-auth";
+import { resolveEphemeralPosToken } from "@/app/lib/pos-token-store";
+import { recordCatalogSyncAuditLog } from "@/app/lib/audit-log";
 import {
   getSupabaseAdmin,
   isSupabaseAdminConfigured,
@@ -52,14 +55,35 @@ const SIPCASH_EXACT_CATEGORIES: ReadonlySet<string> = new Set<SipCashExactCatego
 ]);
 
 const SQUARE_API_VERSION = "2025-01-23";
+const MAX_SYNC_ITEMS = 500;
+const MAX_SYNC_RETAIL_ITEMS = 500;
+const MAX_SYNC_MODIFIERS = 500;
+const MAX_MODIFIER_GROUPS = 50;
+const MAX_OPTIONS_PER_GROUP = 200;
+const MAX_STUDIO_PAGES = 25;
+const MAX_ITEM_PRICE_CENTS = 100_000; // $1,000.00 upper sanity bound
+const MAX_MODIFIER_DELTA_CENTS = 50_000; // $500.00 upper sanity bound
+const STRICT_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+interface RawSyncItemWithOptionalExactCat extends StagedMenuItem {
+  sipCashCategory?: string;
+  category?: string;
+}
+
+interface RawModifierWithOptionalDelta extends StagedModifierOption {
+  price_delta_cents?: unknown;
+  priceDeltaCents?: unknown;
+  price?: unknown;
+  upchargeDollars?: unknown;
+}
 
 interface CatalogSyncRequestBody {
   merchant_slug?: string;
   mode?: CatalogDeployMode;
   storeProfile?: Partial<StoreProfileData>;
-  stagedItems?: StagedMenuItem[];
+  stagedItems?: RawSyncItemWithOptionalExactCat[];
   retailItems?: StagedRetailItem[];
-  modifiers?: StagedModifierOption[];
+  modifiers?: RawModifierWithOptionalDelta[];
   rulesConfig?: Partial<BusinessRulesConfig> | null;
   studioGridPages?: PersistedGridTile[][];
   posAuth?: Partial<PosAuthRecord> | null;
@@ -257,9 +281,8 @@ async function fetchExistingSquareCatalogMap(
       });
 
       if (!res.ok) {
-        const errBody = await res.text();
         throw new Error(
-          `Square catalog read preflight returned HTTP ${res.status}: ${errBody.slice(0, 240)}`
+          `Square catalog read preflight returned HTTP ${res.status}.`
         );
       }
 
@@ -368,7 +391,275 @@ async function fetchExistingSquareCatalogMap(
   return result;
 }
 
+function validateRawSyncRequestPayload(
+  body: CatalogSyncRequestBody
+): string | null {
+  if (body.stagedItems !== undefined && !Array.isArray(body.stagedItems)) {
+    return "Invalid payload: 'stagedItems' must be an array.";
+  }
+  if (body.retailItems !== undefined && !Array.isArray(body.retailItems)) {
+    return "Invalid payload: 'retailItems' must be an array.";
+  }
+  if (body.modifiers !== undefined && !Array.isArray(body.modifiers)) {
+    return "Invalid payload: 'modifiers' must be an array.";
+  }
+  if (
+    body.studioGridPages !== undefined &&
+    !Array.isArray(body.studioGridPages)
+  ) {
+    return "Invalid payload: 'studioGridPages' must be an array.";
+  }
+
+  const rawItems = body.stagedItems || [];
+  const rawRetail = body.retailItems || [];
+  const rawModifiers = body.modifiers || [];
+  const rawPages = body.studioGridPages || [];
+
+  if (rawItems.length > MAX_SYNC_ITEMS) {
+    return `Payload exceeds maximum stagedItems count (${rawItems.length} > ${MAX_SYNC_ITEMS}).`;
+  }
+  if (rawRetail.length > MAX_SYNC_RETAIL_ITEMS) {
+    return `Payload exceeds maximum retailItems count (${rawRetail.length} > ${MAX_SYNC_RETAIL_ITEMS}).`;
+  }
+  if (rawModifiers.length > MAX_SYNC_MODIFIERS) {
+    return `Payload exceeds maximum modifiers count (${rawModifiers.length} > ${MAX_SYNC_MODIFIERS}).`;
+  }
+  if (rawPages.length > MAX_STUDIO_PAGES) {
+    return `Payload exceeds maximum studioGridPages count (${rawPages.length} > ${MAX_STUDIO_PAGES}).`;
+  }
+
+  for (let i = 0; i < rawItems.length; i++) {
+    const item = rawItems[i];
+    if (!item || typeof item !== "object") {
+      return `Invalid stagedItems[${i}]: expected object.`;
+    }
+    if (item.included === false) continue;
+    if (typeof item.name !== "string" || !item.name.trim()) {
+      return `Invalid stagedItems[${i}]: non-empty string 'name' is required.`;
+    }
+    if (item.name.trim().length > 160) {
+      return `Invalid stagedItems[${i}]: 'name' exceeds 160 characters.`;
+    }
+    const explicitCat = item.sipCashCategory ?? item.category;
+    if (
+      explicitCat !== undefined &&
+      (typeof explicitCat !== "string" ||
+        !SIPCASH_EXACT_CATEGORIES.has(explicitCat.trim()))
+    ) {
+      return `Invalid stagedItems[${i}] category '${String(
+        explicitCat
+      )}': must be one of ${Array.from(SIPCASH_EXACT_CATEGORIES).join(", ")}.`;
+    }
+    if (item.variations !== undefined) {
+      if (!Array.isArray(item.variations)) {
+        return `Invalid stagedItems[${i}].variations: expected array.`;
+      }
+      for (let vIdx = 0; vIdx < item.variations.length; vIdx++) {
+        const v = item.variations[vIdx];
+        if (
+          !v ||
+          typeof v.price !== "number" ||
+          !Number.isFinite(v.price) ||
+          v.price < 0 ||
+          Math.round(v.price * 100) > MAX_ITEM_PRICE_CENTS
+        ) {
+          return `Invalid stagedItems[${i}].variations[${vIdx}].price: expected finite non-negative dollar amount <= $1000.00.`;
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < rawRetail.length; i++) {
+    const ret = rawRetail[i];
+    if (!ret || typeof ret !== "object") {
+      return `Invalid retailItems[${i}]: expected object.`;
+    }
+    if (ret.included === false) continue;
+    if (typeof ret.name !== "string" || !ret.name.trim()) {
+      return `Invalid retailItems[${i}]: non-empty string 'name' is required.`;
+    }
+    if (
+      ret.suggestedPriceCents !== undefined &&
+      (!Number.isInteger(ret.suggestedPriceCents) ||
+        ret.suggestedPriceCents < 0 ||
+        ret.suggestedPriceCents > MAX_ITEM_PRICE_CENTS)
+    ) {
+      return `Invalid retailItems[${i}].suggestedPriceCents: expected integer cents between 0 and ${MAX_ITEM_PRICE_CENTS}.`;
+    }
+    if (
+      ret.unitCostCents !== undefined &&
+      (!Number.isInteger(ret.unitCostCents) ||
+        ret.unitCostCents < 0 ||
+        ret.unitCostCents > MAX_ITEM_PRICE_CENTS)
+    ) {
+      return `Invalid retailItems[${i}].unitCostCents: expected integer cents between 0 and ${MAX_ITEM_PRICE_CENTS}.`;
+    }
+  }
+
+  for (let i = 0; i < rawModifiers.length; i++) {
+    const mod = rawModifiers[i];
+    if (!mod || typeof mod !== "object") {
+      return `Invalid modifiers[${i}]: expected object.`;
+    }
+    if (mod.included === false) continue;
+    if (typeof mod.name !== "string" || !mod.name.trim()) {
+      return `Invalid modifiers[${i}]: non-empty string 'name' is required.`;
+    }
+    if (mod.name.trim().length > 120) {
+      return `Invalid modifiers[${i}]: 'name' exceeds 120 characters.`;
+    }
+    const directDelta =
+      mod.price_delta_cents !== undefined
+        ? mod.price_delta_cents
+        : mod.priceDeltaCents;
+    if (
+      directDelta !== undefined &&
+      (typeof directDelta !== "number" ||
+        !Number.isInteger(directDelta) ||
+        directDelta < 0 ||
+        directDelta > MAX_MODIFIER_DELTA_CENTS)
+    ) {
+      return `Invalid modifiers[${i}].price_delta_cents: expected non-negative integer cents <= ${MAX_MODIFIER_DELTA_CENTS}.`;
+    }
+    if (
+      mod.unitCostCents !== undefined &&
+      (!Number.isInteger(mod.unitCostCents) ||
+        mod.unitCostCents < 0 ||
+        mod.unitCostCents > MAX_ITEM_PRICE_CENTS)
+    ) {
+      return `Invalid modifiers[${i}].unitCostCents: expected non-negative integer cents.`;
+    }
+    if (
+      mod.upchargeDollars !== undefined &&
+      (typeof mod.upchargeDollars !== "number" ||
+        !Number.isFinite(mod.upchargeDollars) ||
+        mod.upchargeDollars < 0 ||
+        Math.round(mod.upchargeDollars * 100) > MAX_MODIFIER_DELTA_CENTS)
+    ) {
+      return `Invalid modifiers[${i}].upchargeDollars: expected finite non-negative amount.`;
+    }
+  }
+
+  const mp = body.rulesConfig?.modifierPricing;
+  if (mp !== undefined && mp !== null) {
+    if (typeof mp !== "object") {
+      return "Invalid rulesConfig.modifierPricing: expected object.";
+    }
+    for (const key of [
+      "altMilkUpchargeDollars",
+      "extraShotDollars",
+      "syrupSauceAddOnDollars",
+    ] as const) {
+      const val = mp[key];
+      if (
+        val !== undefined &&
+        (typeof val !== "number" ||
+          !Number.isFinite(val) ||
+          val < 0 ||
+          Math.round(val * 100) > MAX_MODIFIER_DELTA_CENTS)
+      ) {
+        return `Invalid rulesConfig.modifierPricing.${key}: expected finite non-negative number.`;
+      }
+    }
+  }
+
+  return null;
+}
+
+function validateNormalizedCatalogBeforeUpsert(
+  items: NormalizedSyncItem[],
+  groups: NormalizedModifierGroup[]
+): string | null {
+  if (items.length === 0) {
+    return "No active staged items or retail SKUs found to sync. Stage at least one menu item in Step 1 first.";
+  }
+  if (items.length > MAX_SYNC_ITEMS) {
+    return `Normalized item count (${items.length}) exceeds maximum limit of ${MAX_SYNC_ITEMS}.`;
+  }
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!item.name || item.name.length > 160) {
+      return `Normalized item #${i + 1} has an invalid product name.`;
+    }
+    if (!SIPCASH_EXACT_CATEGORIES.has(item.sipCashCategory)) {
+      return `Normalized item '${item.name}' has invalid category '${item.sipCashCategory}'.`;
+    }
+    if (
+      !Number.isInteger(item.basePriceCents) ||
+      item.basePriceCents < 0 ||
+      item.basePriceCents > MAX_ITEM_PRICE_CENTS
+    ) {
+      return `Normalized item '${item.name}' has non-integer or out-of-range basePriceCents (${item.basePriceCents}).`;
+    }
+    if (!Array.isArray(item.variations) || item.variations.length === 0) {
+      return `Normalized item '${item.name}' must include at least one variation.`;
+    }
+    for (const v of item.variations) {
+      if (
+        !Number.isInteger(v.priceCents) ||
+        v.priceCents < 0 ||
+        v.priceCents > MAX_ITEM_PRICE_CENTS
+      ) {
+        return `Variation '${v.displayLabel}' on '${item.name}' has invalid integer priceCents (${v.priceCents}).`;
+      }
+    }
+  }
+
+  if (groups.length > MAX_MODIFIER_GROUPS) {
+    return `Normalized modifier group count (${groups.length}) exceeds maximum limit of ${MAX_MODIFIER_GROUPS}.`;
+  }
+
+  let totalOptions = 0;
+  for (const grp of groups) {
+    if (!grp.name || grp.name.length > 120) {
+      return "Modifier group has an empty or oversized name.";
+    }
+    if (
+      !Number.isInteger(grp.minSelections) ||
+      !Number.isInteger(grp.maxSelections) ||
+      grp.minSelections < 0 ||
+      grp.maxSelections < grp.minSelections
+    ) {
+      return `Modifier group '${grp.name}' has invalid min/max selection bounds.`;
+    }
+    if (grp.options.length === 0 || grp.options.length > MAX_OPTIONS_PER_GROUP) {
+      return `Modifier group '${grp.name}' has invalid option count (${grp.options.length}).`;
+    }
+    totalOptions += grp.options.length;
+    for (const opt of grp.options) {
+      if (!opt.name || opt.name.length > 120) {
+        return `Modifier option in group '${grp.name}' has an empty or oversized name.`;
+      }
+      if (
+        !Number.isInteger(opt.priceDeltaCents) ||
+        opt.priceDeltaCents < 0 ||
+        opt.priceDeltaCents > MAX_MODIFIER_DELTA_CENTS
+      ) {
+        return `Modifier '${opt.name}' in group '${grp.name}' has invalid integer price_delta_cents (${opt.priceDeltaCents}).`;
+      }
+    }
+  }
+
+  if (totalOptions > MAX_SYNC_MODIFIERS + 30) {
+    return `Total normalized modifier count (${totalOptions}) exceeds allowed limit.`;
+  }
+
+  return null;
+}
+
 export async function POST(request: NextRequest) {
+  // 0. Enforce server-side operator authentication (rejects unauthenticated requests with 401/403)
+  const auth = requireOperatorAuth(request);
+  if (!auth.ok) return auth.response;
+  const operator = auth.operator;
+
+  let auditMerchantSlug = "unassigned";
+  let auditMode: CatalogDeployMode = "sipcash-only";
+  let inputStagedCount = 0;
+  let inputRetailCount = 0;
+  let inputModCount = 0;
+
   try {
     if (!isSupabaseAdminConfigured()) {
       return NextResponse.json(
@@ -385,7 +676,7 @@ export async function POST(request: NextRequest) {
       | CatalogSyncRequestBody
       | null;
 
-    if (!body || typeof body !== "object") {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
       return NextResponse.json(
         { success: false, error: "Invalid JSON request body." },
         { status: 400 }
@@ -396,7 +687,12 @@ export async function POST(request: NextRequest) {
     const rawSlug = typeof body.merchant_slug === "string" ? body.merchant_slug : "";
     const merchantSlug = toSlug(rawSlug.trim());
 
-    if (!merchantSlug || merchantSlug === "unassigned") {
+    if (
+      !merchantSlug ||
+      merchantSlug === "unassigned" ||
+      merchantSlug.length > 64 ||
+      !STRICT_SLUG_PATTERN.test(merchantSlug)
+    ) {
       return NextResponse.json(
         {
           success: false,
@@ -406,6 +702,7 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
+    auditMerchantSlug = merchantSlug;
 
     // 2. Validate explicit deploy mode
     const mode = body.mode;
@@ -419,6 +716,52 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
+    auditMode = mode;
+
+    // 2b. Validate raw request payload fields BEFORE processing or upserting
+    const rawValidationError = validateRawSyncRequestPayload(body);
+    if (rawValidationError) {
+      await recordCatalogSyncAuditLog({
+        operatorIdentity: operator.operatorId,
+        authMethod: operator.authMethod,
+        merchantSlug,
+        merchantId: null,
+        mode,
+        status: "rejected",
+        reason: rawValidationError,
+        counts: {
+          inputStagedItems: Array.isArray(body.stagedItems)
+            ? body.stagedItems.length
+            : 0,
+          inputRetailItems: Array.isArray(body.retailItems)
+            ? body.retailItems.length
+            : 0,
+          inputModifiers: Array.isArray(body.modifiers)
+            ? body.modifiers.length
+            : 0,
+          syncedItems: 0,
+          syncedModifierGroups: 0,
+          syncedModifiers: 0,
+          syncedLinks: 0,
+          squareObjectsUpserted: 0,
+          warningsCount: 0,
+        },
+      });
+      return NextResponse.json(
+        { success: false, error: rawValidationError },
+        { status: 400 }
+      );
+    }
+
+    inputStagedCount = (body.stagedItems || []).filter(
+      (i) => i && i.included !== false
+    ).length;
+    inputRetailCount = (body.retailItems || []).filter(
+      (r) => r && r.included !== false
+    ).length;
+    inputModCount = (body.modifiers || []).filter(
+      (m) => m && m.included !== false
+    ).length;
 
     const warnings: string[] = [];
     const supabaseAdmin = getSupabaseAdmin();
@@ -522,8 +865,17 @@ export async function POST(request: NextRequest) {
       if (seenItemNames.has(dedupeKey)) continue;
       seenItemNames.add(dedupeKey);
 
+      const explicitSipCashCat =
+        typeof rawItem.sipCashCategory === "string" &&
+        rawItem.sipCashCategory.trim()
+          ? rawItem.sipCashCategory.trim()
+          : typeof rawItem.category === "string" && rawItem.category.trim()
+          ? rawItem.category.trim()
+          : null;
       const effectiveRawCat =
-        studioCategoryOverrides.get(dedupeKey) || rawItem.categoryName;
+        explicitSipCashCat ||
+        studioCategoryOverrides.get(dedupeKey) ||
+        rawItem.categoryName;
       const sipCashCategory = mapToSipCashCategory(
         cleanName,
         effectiveRawCat,
@@ -877,13 +1229,27 @@ export async function POST(request: NextRequest) {
       const lowerGroup = groupHint.toLowerCase();
       const lowerName = modName.toLowerCase();
 
+      const directDeltaCents =
+        typeof mod.price_delta_cents === "number" &&
+        Number.isInteger(mod.price_delta_cents) &&
+        mod.price_delta_cents >= 0
+          ? mod.price_delta_cents
+          : typeof mod.priceDeltaCents === "number" &&
+            Number.isInteger(mod.priceDeltaCents) &&
+            mod.priceDeltaCents >= 0
+          ? mod.priceDeltaCents
+          : null;
+
       const upchargeDollars = resolveModifierOptionUpcharge(
         modName,
         groupHint,
         activeStagedModifiers,
         modifierPricing
       );
-      const priceDeltaCents = Math.max(0, Math.round(upchargeDollars * 100));
+      const priceDeltaCents =
+        directDeltaCents !== null
+          ? directDeltaCents
+          : Math.max(0, Math.round(upchargeDollars * 100));
 
       const optionObj: NormalizedModifierOption = {
         clientKey: makeSafeKey(`mod_${modName}`, i + 20),
@@ -1018,6 +1384,49 @@ export async function POST(request: NextRequest) {
       });
     }
 
+    // 7b. Strictly validate all normalized items, categories, and integer price_delta_cents BEFORE any Square or Supabase write
+    const normalizedValidationError = validateNormalizedCatalogBeforeUpsert(
+      normalizedItems,
+      modifierGroupsToSync
+    );
+    if (normalizedValidationError) {
+      await recordCatalogSyncAuditLog({
+        operatorIdentity: operator.operatorId,
+        authMethod: operator.authMethod,
+        merchantSlug,
+        merchantId: null,
+        mode,
+        status: "rejected",
+        reason: normalizedValidationError,
+        supabaseAdmin,
+        counts: {
+          inputStagedItems: inputStagedCount,
+          inputRetailItems: inputRetailCount,
+          inputModifiers: inputModCount,
+          syncedItems: 0,
+          syncedModifierGroups: 0,
+          syncedModifiers: 0,
+          syncedLinks: 0,
+          squareObjectsUpserted: 0,
+          warningsCount: warnings.length,
+        },
+      });
+      return NextResponse.json(
+        {
+          success: false,
+          error: normalizedValidationError,
+        },
+        { status: 400 }
+      );
+    }
+
+    // 7c. Resolve server-side ephemeral POS token bound during Step 3 handshake (never persisted in browser localStorage)
+    const ephemeralPos = resolveEphemeralPosToken({
+      request,
+      operatorId: operator.operatorId,
+      merchantSlug,
+    });
+
     // 8. Check existing merchant row in Supabase (for existing Square token or IDs)
     const { data: existingMerchant } = await supabaseAdmin
       .from(SIPCASH_TABLES.merchants)
@@ -1045,24 +1454,31 @@ export async function POST(request: NextRequest) {
     let squareObjectsUpserted = 0;
 
     if (mode === "square-and-sipcash") {
-      const headerToken =
-        request.headers.get("x-square-access-token")?.trim() ||
-        request.headers
-          .get("authorization")
-          ?.replace(/^Bearer\s+/i, "")
-          .trim() ||
-        "";
-      const bodyToken = (
-        body.squareAccessToken ||
-        body.posAuth?.accessToken ||
-        ""
-      ).trim();
+      const explicitSquareHeader =
+        request.headers.get("x-square-access-token")?.trim() || "";
+      const explicitSquareBody = (body.squareAccessToken || "").trim();
+
+      if (
+        explicitSquareHeader === "USE_SERVER_ENV" ||
+        explicitSquareBody === "USE_SERVER_ENV"
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Server production token shortcuts are disabled. Connect a merchant-scoped Square token in Step 3.",
+          },
+          { status: 403 }
+        );
+      }
+
+      const ephemeralSquareToken =
+        ephemeralPos?.provider === "square" ? ephemeralPos.accessToken : "";
       const dbSquareToken =
         typeof existingMerchantRecord?.pos_access_token === "string" &&
         existingMerchantRecord.pos_provider === "square"
           ? existingMerchantRecord.pos_access_token.trim()
           : "";
-      const envToken = (process.env.SQUARE_ACCESS_TOKEN || "").trim();
 
       const isUsableSquareToken = (tok: string) =>
         Boolean(
@@ -1072,20 +1488,22 @@ export async function POST(request: NextRequest) {
             !tok.startsWith("clv_")
         );
 
-      const resolvedSquareToken = isUsableSquareToken(bodyToken)
-        ? bodyToken
-        : isUsableSquareToken(headerToken)
-        ? headerToken
+      const resolvedSquareToken = isUsableSquareToken(explicitSquareBody)
+        ? explicitSquareBody
+        : isUsableSquareToken(explicitSquareHeader)
+        ? explicitSquareHeader
+        : isUsableSquareToken(ephemeralSquareToken)
+        ? ephemeralSquareToken
         : isUsableSquareToken(dbSquareToken)
         ? dbSquareToken
-        : envToken;
+        : "";
 
       if (!resolvedSquareToken) {
         return NextResponse.json(
           {
             success: false,
             error:
-              "Square Access Token is missing for 'Full Square Update + SipCash Sync'. Connect Square in Step 3, configure SQUARE_ACCESS_TOKEN, or select 'SipCash Only' mode.",
+              "Square Access Token is missing for 'Full Square Update + SipCash Sync'. Connect a merchant Square token in Step 3 or select 'SipCash Only' mode.",
           },
           { status: 400 }
         );
@@ -1355,11 +1773,31 @@ export async function POST(request: NextRequest) {
             ?.map((e) => e.detail || e.code)
             .filter(Boolean)
             .join("; ") || `Square API returned HTTP ${squareRes.status}`;
+        await recordCatalogSyncAuditLog({
+          operatorIdentity: operator.operatorId,
+          authMethod: operator.authMethod,
+          merchantSlug,
+          merchantId: null,
+          mode,
+          status: "error",
+          reason: `Square batch-upsert HTTP ${squareRes.status}`,
+          supabaseAdmin,
+          counts: {
+            inputStagedItems: inputStagedCount,
+            inputRetailItems: inputRetailCount,
+            inputModifiers: inputModCount,
+            syncedItems: 0,
+            syncedModifierGroups: 0,
+            syncedModifiers: 0,
+            syncedLinks: 0,
+            squareObjectsUpserted: 0,
+            warningsCount: warnings.length,
+          },
+        });
         return NextResponse.json(
           {
             success: false,
             error: `Square Catalog batch-upsert failed: ${errDetail}`,
-            details: squareData.errors || squareData,
           },
           { status: squareRes.status >= 400 ? squareRes.status : 502 }
         );
@@ -1439,7 +1877,9 @@ export async function POST(request: NextRequest) {
         : null);
 
     const resolvedPosProvider =
-      body.posAuth?.provider === "clover" || body.posAuth?.provider === "square"
+      ephemeralPos?.provider === "clover" || ephemeralPos?.provider === "square"
+        ? ephemeralPos.provider
+        : body.posAuth?.provider === "clover" || body.posAuth?.provider === "square"
         ? body.posAuth.provider
         : typeof existingMerchantRecord?.pos_provider === "string" &&
           (existingMerchantRecord.pos_provider === "square" ||
@@ -1501,14 +1941,13 @@ export async function POST(request: NextRequest) {
       ...standardTierNewRowDefaults,
     };
 
-    const incomingToken = (body.posAuth?.accessToken || "").trim();
+    const serverBoundToken = (ephemeralPos?.accessToken || "").trim();
     if (
-      incomingToken &&
-      incomingToken !== "USE_SERVER_ENV" &&
-      !incomingToken.startsWith("oauth_") &&
-      !incomingToken.startsWith("clv_")
+      serverBoundToken &&
+      serverBoundToken !== "USE_SERVER_ENV" &&
+      !serverBoundToken.startsWith("oauth_")
     ) {
-      merchantPayload.pos_access_token = incomingToken;
+      merchantPayload.pos_access_token = serverBoundToken;
     }
 
     let merchantId: string | null =
@@ -1968,6 +2407,28 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    // 15. Record strictly non-secret audit log entry (operator identity, merchant_slug, timestamp, counts)
+    const auditEntry = await recordCatalogSyncAuditLog({
+      operatorIdentity: operator.operatorId,
+      authMethod: operator.authMethod,
+      merchantSlug,
+      merchantId,
+      mode,
+      status: "success",
+      supabaseAdmin,
+      counts: {
+        inputStagedItems: inputStagedCount,
+        inputRetailItems: inputRetailCount,
+        inputModifiers: inputModCount,
+        syncedItems: syncedItemsCount,
+        syncedModifierGroups: syncedModifierGroupsCount,
+        syncedModifiers: syncedModifiersCount,
+        syncedLinks: syncedLinksCount,
+        squareObjectsUpserted,
+        warningsCount: warnings.length,
+      },
+    });
+
     return NextResponse.json({
       success: true,
       mode,
@@ -1979,8 +2440,34 @@ export async function POST(request: NextRequest) {
       syncedLinks: syncedLinksCount,
       squareObjectsUpserted,
       warnings,
+      audit: {
+        auditId: auditEntry.auditId,
+        timestamp: auditEntry.timestamp,
+        operatorIdentity: auditEntry.operatorIdentity,
+        authMethod: auditEntry.authMethod,
+      },
     });
   } catch (err: unknown) {
+    await recordCatalogSyncAuditLog({
+      operatorIdentity: operator.operatorId,
+      authMethod: operator.authMethod,
+      merchantSlug: auditMerchantSlug,
+      merchantId: null,
+      mode: auditMode,
+      status: "error",
+      reason: "Unhandled sync error",
+      counts: {
+        inputStagedItems: inputStagedCount,
+        inputRetailItems: inputRetailCount,
+        inputModifiers: inputModCount,
+        syncedItems: 0,
+        syncedModifierGroups: 0,
+        syncedModifiers: 0,
+        syncedLinks: 0,
+        squareObjectsUpserted: 0,
+        warningsCount: 0,
+      },
+    });
     const message =
       err instanceof Error ? err.message : "Unexpected server error during sync.";
     return NextResponse.json(

@@ -15,12 +15,13 @@ import {
   restoreSessionToActiveStage,
   exportAllSessionsJson,
   exportSingleSessionJson,
-  getPosAuthStorageKey,
+  readSanitizedPosAuthMetadata,
   type IntakeStageData,
   type OnboardingSession,
   type BusinessRulesConfig,
   type PosAuthRecord,
 } from "@/app/lib/pipeline-store";
+import OperatorAuthBadge from "@/app/components/OperatorAuthBadge";
 
 export default function BarMaidMasterDashboardPage() {
   const router = useRouter();
@@ -41,15 +42,9 @@ export default function BarMaidMasterDashboardPage() {
       const nextMap: Record<string, PosAuthRecord> = {};
       slugs.forEach((slug) => {
         if (!slug || slug === "unassigned") return;
-        const authKey = getPosAuthStorageKey(slug);
-        const rawAuth =
-          localStorage.getItem(authKey) || sessionStorage.getItem(authKey);
-        if (rawAuth) {
-          try {
-            nextMap[slug] = JSON.parse(rawAuth) as PosAuthRecord;
-          } catch {
-            // Ignore malformed auth entry
-          }
+        const sanitized = readSanitizedPosAuthMetadata(slug);
+        if (sanitized) {
+          nextMap[slug] = sanitized;
         }
       });
       return nextMap;
@@ -516,6 +511,7 @@ export default function BarMaidMasterDashboardPage() {
 
           {/* Right Global Controls */}
           <div className="flex flex-wrap items-center gap-2.5">
+            <OperatorAuthBadge />
             <button
               type="button"
               onClick={handleCreateNewClientFolder}
