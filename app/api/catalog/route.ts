@@ -22,18 +22,21 @@ export async function GET(request: Request) {
 
   try {
     const { searchParams } = new URL(request.url);
-    const requestedSlug = toSlug(
-      searchParams.get("merchant_slug") ||
-        process.env.NEXT_PUBLIC_DEFAULT_MERCHANT_SLUG ||
-        ""
-    );
+    const rawSlugParam = (searchParams.get("merchant_slug") || "").trim();
+    const requestedSlug = toSlug(rawSlugParam);
 
-    if (!requestedSlug || requestedSlug === "unassigned") {
+    if (
+      !rawSlugParam ||
+      !requestedSlug ||
+      requestedSlug === "unassigned" ||
+      requestedSlug.length > 64 ||
+      !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(requestedSlug)
+    ) {
       return NextResponse.json(
         {
           success: false,
           error:
-            "A valid merchant_slug is required to query a merchant POS catalog.",
+            "A valid explicit merchant_slug query parameter is required (cannot be missing or 'unassigned').",
         },
         { status: 400 }
       );

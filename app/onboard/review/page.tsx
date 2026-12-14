@@ -54,6 +54,8 @@ export default function OnboardingReviewAndSyncPage() {
   );
   const [posAuth, setPosAuth] = useState<PosAuthRecord | null>(null);
   const [savedSessions, setSavedSessions] = useState<OnboardingSession[]>([]);
+  const [explicitUnassignedQuery, setExplicitUnassignedQuery] =
+    useState<boolean>(false);
 
   const [deployMode, setDeployMode] = useState<DeployMode>("sipcash-only");
   const [confirmSquarePush, setConfirmSquarePush] = useState<boolean>(false);
@@ -89,7 +91,12 @@ export default function OnboardingReviewAndSyncPage() {
 
     try {
       const params = new URLSearchParams(window.location.search);
-      const queryMerchant = toSlug(params.get("merchant") || "");
+      const rawMerchantParam = (params.get("merchant") || "").trim();
+      const queryMerchant = toSlug(rawMerchantParam);
+
+      if (queryMerchant === "unassigned") {
+        setExplicitUnassignedQuery(true);
+      }
 
       const rawStage =
         localStorage.getItem(INTAKE_STAGE_STORAGE_KEY) ||
@@ -107,14 +114,17 @@ export default function OnboardingReviewAndSyncPage() {
         parsedRules = JSON.parse(rawRules) as BusinessRulesConfig;
       }
 
-      const currentSlug =
-        parsedRules?.merchant_slug ||
+      const stageSlug =
         parsedStage?.storeProfile?.merchantSlug ||
         toSlug(
           parsedStage?.storeProfile?.dbaName ||
             parsedStage?.storeProfile?.legalName ||
             ""
         );
+      const currentSlug =
+        stageSlug ||
+        (!parsedStage ? parsedRules?.merchant_slug : "") ||
+        "";
 
       if (
         queryMerchant &&
@@ -132,6 +142,13 @@ export default function OnboardingReviewAndSyncPage() {
         }
       }
 
+      if (queryMerchant === "unassigned") {
+        if (stageSlug && stageSlug !== "unassigned") {
+          parsedStage = null;
+        }
+        parsedRules = null;
+      }
+
       if (parsedStage) {
         setStageData(parsedStage);
       }
@@ -140,33 +157,41 @@ export default function OnboardingReviewAndSyncPage() {
       }
 
       const slug =
-        parsedRules?.merchant_slug ||
-        parsedStage?.storeProfile?.merchantSlug ||
-        toSlug(
-          parsedStage?.storeProfile?.dbaName ||
-            parsedStage?.storeProfile?.legalName ||
-            ""
-        ) ||
-        queryMerchant ||
-        "unassigned";
+        queryMerchant === "unassigned"
+          ? "unassigned"
+          : parsedStage?.storeProfile?.merchantSlug ||
+            toSlug(
+              parsedStage?.storeProfile?.dbaName ||
+                parsedStage?.storeProfile?.legalName ||
+                ""
+            ) ||
+            (!parsedStage ? parsedRules?.merchant_slug : "") ||
+            queryMerchant ||
+            "unassigned";
 
-      if (slug && slug !== "unassigned") {
+      if (isValidAssignedMerchantSlug(slug)) {
         setPosAuth(readSanitizedPosAuthMetadata(slug));
+      } else {
+        setPosAuth(null);
       }
     } catch {
       // Ignore storage errors
     }
   }, []);
 
-  const resolvedSlug =
-    rulesConfig?.merchant_slug ||
+  const derivedStageSlug =
     stageData?.storeProfile?.merchantSlug ||
     toSlug(
       stageData?.storeProfile?.dbaName ||
         stageData?.storeProfile?.legalName ||
         ""
-    ) ||
-    "unassigned";
+    );
+
+  const resolvedSlug = explicitUnassignedQuery
+    ? "unassigned"
+    : derivedStageSlug ||
+      (!stageData ? rulesConfig?.merchant_slug : "") ||
+      "unassigned";
 
   const hasValidSlug = isValidAssignedMerchantSlug(resolvedSlug);
 
@@ -378,6 +403,7 @@ export default function OnboardingReviewAndSyncPage() {
     setSyncError(null);
     setSyncSummary(null);
     setConfirmSquarePush(false);
+    setExplicitUnassignedQuery(false);
 
     if (val === "__new__") {
       clearActiveStageAndRulesFromStorage();
@@ -401,6 +427,9 @@ export default function OnboardingReviewAndSyncPage() {
         ) ||
         "unassigned";
       setPosAuth(readSanitizedPosAuthMetadata(nextSlug));
+      router.replace(
+        `/onboard/review?merchant=${encodeURIComponent(nextSlug)}`
+      );
     }
   };
 
@@ -517,6 +546,65 @@ export default function OnboardingReviewAndSyncPage() {
     }
   };
 
+  const posSnapshotStatus = (() => {
+    if (
+      !operatorSession.checked ||
+      (hasValidSlug && operatorSession.authenticated && !serverPosStatus.checked)
+    ) {
+      return {
+        label: "Verifying POS Session...",
+        tone: "slate" as const,
+      };
+    }
+    if (livePosConnected && livePosProvider) {
+      const providerName =
+        livePosProvider === "clover" ? "Clover POS" : "Square POS";
+      const snapshotDetail = posAuth?.catalogSnapshot
+        ? ` · ${posAuth.catalogSnapshot.itemsCount} Live Items`
+        : "";
+      return {
+        label: `${providerName} Verified (${liveMaskedToken}${snapshotDetail})`,
+        tone: "emerald" as const,
+      };
+    }
+    if (!operatorSession.authenticated) {
+      return {
+        label: posAuth
+          ? "Pending Operator Unlock"
+          : "Not Connected (Pending Operator Unlock)",
+        tone: "amber" as const,
+      };
+    }
+    if (deployMode === "square-and-sipcash") {
+      return {
+        label: "Not Connected (Square Auth Required)",
+        tone: "rose" as const,
+      };
+    }
+    return {
+      label: "Not Connected (SipCash-Only Safe Mode)",
+      tone: "slate" as const,
+    };
+  })();
+
+  const posSnapshotBadgeClasses =
+    posSnapshotStatus.tone === "emerald"
+      ? "bg-emerald-950/80 border-emerald-700/60 text-emerald-300"
+      : posSnapshotStatus.tone === "amber"
+      ? "bg-amber-950/70 border-amber-700/60 text-amber-300"
+      : posSnapshotStatus.tone === "rose"
+      ? "bg-rose-950/70 border-rose-700/60 text-rose-300"
+      : "bg-slate-900 border-slate-700 text-slate-300";
+
+  const posSnapshotDotClasses =
+    posSnapshotStatus.tone === "emerald"
+      ? "bg-emerald-400 animate-pulse"
+      : posSnapshotStatus.tone === "amber"
+      ? "bg-amber-400"
+      : posSnapshotStatus.tone === "rose"
+      ? "bg-rose-400"
+      : "bg-slate-500";
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans pb-24">
       <PipelineHeader
@@ -527,17 +615,38 @@ export default function OnboardingReviewAndSyncPage() {
         onSwitchClient={handleFastSwitchClient}
         subtitle="Step 5: Review & Canonical Cloud Sync"
         stepStatuses={readinessSnapshot.stepStatuses}
+        rightSlot={
+          <div
+            className={`rounded-full px-3 py-1 text-xs font-mono border flex items-center space-x-1.5 ${posSnapshotBadgeClasses}`}
+          >
+            <span
+              className={`h-2 w-2 rounded-full shrink-0 ${posSnapshotDotClasses}`}
+            />
+            <span>POS SNAPSHOT: {posSnapshotStatus.label}</span>
+          </div>
+        }
       />
 
       {/* Main Content */}
       <main className="flex-1 max-w-6xl w-full mx-auto p-6 space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <span className="text-xs font-mono uppercase text-amber-400">
-              Final Pipeline Stage
-            </span>
-            <h1 className="text-2xl font-bold tracking-tight text-white mt-0.5">
-              Step 5: Review &amp; Canonical Sync ({resolvedSlug})
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-xs font-mono uppercase text-amber-400">
+                Final Pipeline Stage
+              </span>
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border text-[11px] font-mono ${posSnapshotBadgeClasses}`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full shrink-0 ${posSnapshotDotClasses}`}
+                />
+                <span>POS SNAPSHOT: {posSnapshotStatus.label}</span>
+              </span>
+            </div>
+            <h1 className="text-2xl font-bold tracking-tight text-white mt-1">
+              Step 5: Review &amp; Canonical Sync (
+              {hasValidSlug ? resolvedSlug : "unassigned — blocked"})
             </h1>
             <p className="text-sm text-slate-400 mt-1">
               Verify reconciled merchant identity, select your POS deploy mode,
@@ -558,51 +667,86 @@ export default function OnboardingReviewAndSyncPage() {
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-3">
-            <h2 className="text-base font-bold text-white border-b border-slate-800 pb-3">
-              Store Identity &amp; Tenant Scope
-            </h2>
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <h2 className="text-base font-bold text-white">
+                Store Identity &amp; Tenant Scope
+              </h2>
+              <span
+                className={`text-[10px] font-mono uppercase font-bold px-2 py-0.5 rounded border ${
+                  hasValidSlug && totalPublishableItems > 0
+                    ? "bg-emerald-950/70 border-emerald-700/60 text-emerald-300"
+                    : "bg-rose-950/70 border-rose-700/60 text-rose-300"
+                }`}
+              >
+                {!hasValidSlug
+                  ? "Blocked: Unassigned Slug"
+                  : totalPublishableItems <= 0
+                  ? "Blocked: 0 Catalog Items"
+                  : "Ready to Provision"}
+              </span>
+            </div>
             <div className="space-y-2 text-xs">
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-3">
                 <span className="text-slate-400">DBA / Trade Name:</span>
-                <span className="font-bold text-white">{resolvedDba}</span>
+                <span
+                  className={`font-bold ${
+                    hasValidSlug ? "text-white" : "text-rose-300"
+                  }`}
+                >
+                  {hasValidSlug ? resolvedDba : "Unassigned — Set in Step 1"}
+                </span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-3">
                 <span className="text-slate-400">Legal Entity Name:</span>
                 <span className="font-medium text-slate-200">
                   {resolvedLegal}
                 </span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-3">
                 <span className="text-slate-400">Canonical merchant_slug:</span>
                 <span
-                  className={`font-mono font-bold ${
+                  className={`font-mono font-bold text-right ${
                     hasValidSlug ? "text-amber-400" : "text-rose-400"
                   }`}
                 >
-                  {resolvedSlug}
+                  {hasValidSlug
+                    ? resolvedSlug
+                    : "Unassigned — Select or Create Merchant Slug First"}
                 </span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400">POS Handshake:</span>
-                {livePosConnected ? (
-                  <span className="font-mono text-emerald-400">
-                    {livePosProvider?.toUpperCase()} Verified ({liveMaskedToken})
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-400">Provisioning Status:</span>
+                {!hasValidSlug ? (
+                  <span className="font-mono font-semibold text-rose-400 text-right">
+                    Blocked (Unassigned — Select or Create Merchant Slug First)
                   </span>
-                ) : !operatorSession.authenticated && posAuth ? (
-                  <span className="font-mono text-amber-300">
-                    Pending Operator Auth Unlock
-                  </span>
-                ) : deployMode === "square-and-sipcash" ? (
-                  <span className="font-mono text-rose-400">
-                    Not Connected (Square Auth Required)
+                ) : totalPublishableItems <= 0 ? (
+                  <span className="font-mono font-semibold text-amber-300 text-right">
+                    Blocked (Stage Catalog Items in Step 1 First)
                   </span>
                 ) : (
-                  <span className="font-mono text-slate-400">
-                    Not Connected (SipCash-Only Available)
+                  <span className="font-mono font-semibold text-emerald-400 text-right">
+                    Ready to Provision ({resolvedSlug})
                   </span>
                 )}
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-400">POS Snapshot:</span>
+                <span
+                  className={`font-mono text-right ${
+                    posSnapshotStatus.tone === "emerald"
+                      ? "text-emerald-400"
+                      : posSnapshotStatus.tone === "amber"
+                      ? "text-amber-300"
+                      : posSnapshotStatus.tone === "rose"
+                      ? "text-rose-400"
+                      : "text-slate-400"
+                  }`}
+                >
+                  {posSnapshotStatus.label}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
                 <span className="text-slate-400">Studio Grid Layout:</span>
                 <span className="font-mono text-slate-200">
                   {studioTileCount > 0
@@ -711,17 +855,19 @@ export default function OnboardingReviewAndSyncPage() {
                   hasValidSlug ? "text-emerald-300" : "text-rose-300"
                 }`}
               >
-                {hasValidSlug ? resolvedSlug : "unassigned"}
+                {hasValidSlug
+                  ? resolvedSlug
+                  : "Unassigned — Select or Create Merchant Slug First"}
               </p>
               <p className="text-[11px] text-slate-400 mt-1">
                 {hasValidSlug ? (
-                  "Valid lowercase tenant scope."
+                  `Ready to provision '${resolvedSlug}'.`
                 ) : (
                   <Link
                     href="/onboard/intake"
                     className="text-amber-400 hover:underline font-semibold"
                   >
-                    Set DBA in Step 1 →
+                    Set DBA / Slug in Step 1 →
                   </Link>
                 )}
               </p>
@@ -904,8 +1050,16 @@ export default function OnboardingReviewAndSyncPage() {
                 batch-update the shop&apos;s live Square POS catalog.
               </p>
             </div>
-            <span className="text-[11px] font-mono px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-amber-400">
-              Scope: merchant_slug = &apos;{resolvedSlug}&apos;
+            <span
+              className={`text-[11px] font-mono px-2.5 py-1 rounded-lg border ${
+                hasValidSlug
+                  ? "bg-slate-950 border-slate-800 text-amber-400"
+                  : "bg-rose-950/60 border-rose-800/70 text-rose-300"
+              }`}
+            >
+              {hasValidSlug
+                ? `Scope Ready: merchant_slug = '${resolvedSlug}'`
+                : "Blocked: Unassigned — Select or Create Merchant Slug First"}
             </span>
           </div>
 
@@ -1002,7 +1156,13 @@ export default function OnboardingReviewAndSyncPage() {
                   : "Execute SipCash Supabase Sync (Read-Only Square)"}
               </h3>
               <p className="text-xs text-slate-400 max-w-xl mx-auto">
-                {deployMode === "square-and-sipcash" ? (
+                {!hasValidSlug ? (
+                  <span className="text-rose-300 font-mono">
+                    Provisioning blocked — Unassigned: select or create a valid{" "}
+                    <code>merchant_slug</code> in Step 1 before running catalog
+                    sync.
+                  </span>
+                ) : deployMode === "square-and-sipcash" ? (
                   <>
                     Pushes normalized catalog objects to{" "}
                     <strong className="text-slate-200">
@@ -1289,7 +1449,15 @@ export default function OnboardingReviewAndSyncPage() {
           <div className="flex items-center space-x-3">
             <span className="hidden sm:inline-flex items-center text-xs font-mono text-slate-400">
               Tenant:{" "}
-              <strong className="text-amber-400 ml-1">{resolvedSlug}</strong>
+              <strong
+                className={`ml-1 ${
+                  hasValidSlug ? "text-amber-400" : "text-rose-400"
+                }`}
+              >
+                {hasValidSlug
+                  ? resolvedSlug
+                  : "Unassigned (Blocked)"}
+              </strong>
             </span>
             <Link
               href="/dashboard"
